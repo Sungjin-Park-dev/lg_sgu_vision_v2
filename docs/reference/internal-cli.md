@@ -4,7 +4,7 @@
 
 | 역할 | 경로 |
 |---|---|
-| viewpoint 배치 생성 | `scripts/core/viewpoint/cli.py` |
+| viewpoint 배치 생성 (`--sampler surface` 표면 FPS / `--sampler cad` STEP B-rep 면 격자 + `--selection greedy --coverage`) | `scripts/core/viewpoint/cli.py` |
 | viewpoint IK 검사 | `scripts/core/trajectory/check_ik.py` |
 | 두 자세 사이 충돌-free 이동 계획 | `scripts/core/trajectory/plan_move.py` |
 | ROS2/Isaac 궤적 전송 | `scripts/core/trajectory/publish.py` |

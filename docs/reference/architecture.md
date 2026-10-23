@@ -4,13 +4,20 @@
 
 ```text
 scripts/
-├── apps/       사용자 GUI 4개 (viser 3 + Isaac 1)
-├── core/       viewpoint, trajectory, glns, reconstruction, isaac 엔진
-├── common/     공유 설정과 수학 함수
+├── apps/       사용자 GUI 4개 (viser 3 + Isaac 1) — 진입점. argparse + 조립 + 메인 루프
+├── ui/         GUI 계층: runner(서브프로세스), viser/(ViserApp·팔레트·RobotViz·panels/)
+├── core/       headless 엔진: viewpoint, trajectory, glns, reconstruction, isaac, realscan
+├── common/     numpy-only 공유: config·scene_config·robot(관절 이름·IK 상수)·math_utils·data_paths
 ├── setup/      mesh와 USD 준비 도구
 ├── moveit/     MoveIt sim/real 연동
 └── julia/glns/ GLNS 런타임
 ```
+
+의존 방향은 `apps → ui → core → common` 한쪽뿐이다. `core` 는 `ui`·`apps` 를 import 하지 않고,
+`ui/viser` 는 Isaac 을, `ui/isaac`·`core/isaac` 은 cuRobo·torch·viser 를 import 하지 않는다.
+Isaac 번들 파이썬과 `.venv-piper`(numpy 1.x) 에서 import 되는 것은 `common` 과 numpy-only 인
+`core` 모듈(reconstruction 의 sensor/storage/segment, glns/commands, trajectory_csv)뿐이다 —
+`core.trajectory` 패키지는 import 즉시 cuRobo 를 끌어온다.
 
 ## 처리 흐름
 
