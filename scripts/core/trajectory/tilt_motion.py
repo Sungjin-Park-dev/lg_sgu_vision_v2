@@ -231,19 +231,8 @@ def _unwrap_chain(traj, joint_lower, joint_upper, joint_periods, anchor=None):
 # Main
 # =============================================================================
 
-def main() -> int:
-    args = parse_args()
-
-    print("=" * 64)
-    print("TILT MOTION (orbit around one trajectory row)")
-    print("=" * 64)
-
-    # 충돌 게이트가 시간을 매기기 전에만 반영되면 된다. 여기가 그 앞이다.
-    PT.apply_timing_cli(args)
-
-    # 물체 배치: 씬 → 배치 → CLI override (다른 core CLI 와 같은 순서).
-    apply_object_pose(args, config, log=lambda *_: None)
-
+def _resolve_center(args):
+    """기준 궤적의 한 행 → (center_pose, row_kind, n_rows, wd_m). npz meta 의 물체 배치가 CLI override 없을 때 쓰인다. 실패 시 None."""
     # 궤적 옆 npz meta 가 작업거리와 물체 배치를 갖고 있다 — 그 궤적이 계획된 바로 그 조건.
     # CLI override 가 있으면 그쪽이 이긴다(호출자가 살아있는 기즈모 pose 를 줄 수 있다).
     meta = load_trajectory_meta(args.trajectory)
@@ -257,7 +246,7 @@ def main() -> int:
         center_pose, row_kind, n_rows = load_trajectory_row(args.trajectory, args.row_index)
     except (ValueError, IndexError) as exc:
         print(f"  x {exc}")
-        return 2
+        return None
 
     print(f"  object    : {args.object}  pos="
           f"{np.round(config.TARGET_OBJECT['position'], 3).tolist()} "
@@ -268,7 +257,10 @@ def main() -> int:
     print(f"  roll left/right: {args.roll_min:+.1f} / {args.roll_max:+.1f} deg  x{args.roll_n}")
     print(f"  camera    : pos={np.round(center_pose[:3, 3], 4).tolist()} -> "
           f"surface={np.round(center_pose[:3, 3] + center_pose[:3, 2] * wd_m, 4).tolist()}")
+    return center_pose, row_kind, n_rows, wd_m
 
+def _orbit_poses(args, center_pose, wd_m):
+    """중심 1개 + leg 별 (n-1)개 궤도 포즈 → (target, poses, legs). legs = (라벨, [pose_idx], [angle]). 실패 시 None."""
     # ---- 포즈 생성: 중심 1개 + leg 별 (n-1)개 -------------------------------
     # 기하는 common.tilt_geometry 한 벌뿐이다 — Isaac UI 의 부채꼴 미리보기가 같은 함수를
     # 쓰므로, 화면에 보이는 부채꼴과 여기서 IK 를 푸는 포즈가 어긋날 수 없다.
@@ -284,10 +276,13 @@ def main() -> int:
         legs.append((label, list(range(start, start + len(leg_poses))), leg_angles))
     if not legs:
         print("  x every leg angle is 0 deg - there is no motion to build.")
-        return 2
+        return None
     poses = np.stack(poses)
     print(f"  {len(poses)} poses (1 center + {len(legs)} legs)")
+    return target, poses, legs
 
+def _solve_ik(args, poses):
+    """multi-seed IK + 충돌 필터 → (robot_cfg, world_config, 관절 한계 셋, 포즈별 후보). 중심이 불가능하면 None."""
     # ---- IK + 충돌 필터 ----------------------------------------------------
     print("-" * 64)
     print("IK (multi-seed) + collision filter")
@@ -303,8 +298,11 @@ def main() -> int:
     if not len(candidates[0]):
         print(f"  x no collision-free IK solution for the center pose "
               f"(row #{args.row_index}) - cannot build a tilt here.")
-        return 2
+        return None
+    return robot_cfg, world_config, (joint_lower, joint_upper, joint_periods), candidates
 
+def _reachable_sequence(args, legs, candidates):
+    """leg 마다 도달 가능한 구간까지만 왕복(중심 → 끝 → 중심)으로 방문 순서를 만든다 → (sequence, clamped). 실패 시 None."""
     # ---- leg 별 도달 가능 구간까지만 왕복 (요청 각도 축소) ------------------
     print("-" * 64)
     print("reachable angle per leg")
@@ -330,7 +328,7 @@ def main() -> int:
                             "reached_deg": reached, "samples": int(reach)})
             if not args.clamp:
                 print(f"  x --no-clamp: leg {label} cannot reach {requested:+.1f} deg.")
-                return 2
+                return None
         if reach == 0:
             continue                            # 이 방향으로는 한 샘플도 못 간다
         used = pose_indices[:reach]
@@ -348,8 +346,12 @@ def main() -> int:
 
     if len(sequence) < 2:
         print("  x only the center pose is reachable - no tilt span to move through.")
-        return 2
+        return None
+    return sequence, clamped
 
+def _plan_and_save(args, sequence, clamped, candidates, robot_cfg, world_config, limits, target, row_kind, wd_m) -> int:
+    """분기 선택 DP → 2π unwrap → 충돌 게이트 + CSV 저장. 반환: 종료코드."""
+    joint_lower, joint_upper, joint_periods = limits
     # ---- 분기 선택 DP → 2π unwrap ------------------------------------------
     print("-" * 64)
     print(f"branch-selection DP: {len(sequence)} waypoints")
@@ -404,6 +406,37 @@ def main() -> int:
           f"joint acc vs limit {gate['max_joint_acc_ratio']:.2f}")
     print("=" * 64)
     return 0
+
+def main() -> int:
+    args = parse_args()
+
+    print("=" * 64)
+    print("TILT MOTION (orbit around one trajectory row)")
+    print("=" * 64)
+
+    # 충돌 게이트가 시간을 매기기 전에만 반영되면 된다. 여기가 그 앞이다.
+    PT.apply_timing_cli(args)
+
+    # 물체 배치: 씬 → 배치 → CLI override (다른 core CLI 와 같은 순서).
+    apply_object_pose(args, config, log=lambda *_: None)
+
+    picked = _resolve_center(args)
+    if picked is None:
+        return 2
+    center_pose, row_kind, n_rows, wd_m = picked
+    orbit = _orbit_poses(args, center_pose, wd_m)
+    if orbit is None:
+        return 2
+    target, poses, legs = orbit
+    solved = _solve_ik(args, poses)
+    if solved is None:
+        return 2
+    robot_cfg, world_config, limits, candidates = solved
+    seq = _reachable_sequence(args, legs, candidates)
+    if seq is None:
+        return 2
+    sequence, clamped = seq
+    return _plan_and_save(args, sequence, clamped, candidates, robot_cfg, world_config, limits, target, row_kind, wd_m)
 
 
 if __name__ == "__main__":

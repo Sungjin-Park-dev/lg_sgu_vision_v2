@@ -10,6 +10,7 @@ GTSP 를 하나씩 풀어 ``data/{object}/trajectory/{N}/solution.h5`` 를 쓴�
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import os
 import shutil
 import subprocess
@@ -239,33 +240,43 @@ def _path_reconfig_fields(selected, threshold_rad, base_idx_arr, wrist_idx_arr) 
     )
 
 
-def main() -> int:
-    args = _parse_args()
-    apply_object_pose(args, config)
+@dataclass
+class _SolveState:
+    """main 의 단계 사이를 흐르는 값. 어느 단계가 채우는지 주석에 — 단계 함수는 st 만 받고 st 를 채운다."""
+    args: argparse.Namespace
+    source_path: Path
+    joint_weights: np.ndarray
+    julia: str = None    # [1/6]
+    source: dict = None    # [2/6]
+    graph_edges: np.ndarray = None    # [2/6]
+    joint_lower: np.ndarray = None    # [3/6]
+    joint_upper: np.ndarray = None    # [3/6]
+    joint_periods: np.ndarray = None    # [3/6]
+    wrist3_fixed: float = None    # [3/6]
+    representatives_raw: list = None    # [3/6]
+    candidate_metadata_raw: list = None    # [3/6]
+    candidate_counts_raw: np.ndarray = None    # [3/6]
+    reachable: np.ndarray = None    # [3/6]
+    induced_edges: np.ndarray = None    # [4/6]
+    component_id: np.ndarray = None    # [4/6]
+    components: list = None    # [4/6]
+    component_caps: dict = None    # [4/6]
+    representatives: list = None    # [4/6]
+    candidate_metadata: list = None    # [4/6]
+    candidate_counts: np.ndarray = None    # [4/6]
+    output_path: Path = None    # [5/6]
+    component_results: list = None    # [5/6]
 
-    # Resolve the joint-differentiated reconfiguration cost. --uniform-reconfig
-    # collapses both tiers into a single 6-DoF binary with even L2 weights (the
-    # legacy behaviour) for A/B comparison.
-    joint_weights = np.asarray(
-        args.joint_weights if args.joint_weights is not None else DEFAULT_JOINT_WEIGHTS,
-        dtype=np.float64,
-    )
-    # 계층 순위(base 개수 → 6축 개수 → tilt → 가중 L2)는 build_gtsp_problem 에 고정돼 있다.
-    # 여기서 조절할 수 있는 것은 최하위 동점-깨기 가중치뿐이라, 그것만 보고한다.
-    print(f"  Cost tie-break L2 weights = {joint_weights.round(3).tolist()}")
-    # Strict objective/verifier definitions: q0:q3 base, q0:q6 any.
-    base_idx_arr = np.arange(3, dtype=int)
-    any_idx_arr = np.arange(6, dtype=int)
 
-    source_path = (args.viewpoints.resolve() if args.viewpoints is not None
-                   else config.resolve_viewpoint_path(args.object, args.num_viewpoints).resolve())
+def _stage_environment_and_graph(st: _SolveState):
+    """[1/6] Julia/GLNS 환경 확인, [2/6] viewpoint·Delaunay 그래프 로드(+hop 확장)."""
+    args, source_path = st.args, st.source_path
     print("[1/6] Validating Julia/GLNS environment...")
     julia = _check_glns_environment(args.julia, args.julia_project.resolve())
 
     print("[2/6] Loading raw-index viewpoints and Delaunay graph...")
     source = _load_source(source_path)
-    positions, normals = source["positions"], source["normals"]
-    n_viewpoints = len(positions)
+    n_viewpoints = len(source["positions"])
     source_edges = source["edges"]
     print(f"  {n_viewpoints} viewpoints, {len(source_edges)} Delaunay edges")
     if args.delaunay_expand_hops > 1:
@@ -275,7 +286,15 @@ def main() -> int:
               f"(more ordering freedom for GLNS)")
     else:
         graph_edges = source_edges
+    st.julia = julia
+    st.source = source
+    st.graph_edges = graph_edges
 
+def _stage_ik_candidates(st: _SolveState):
+    """[3/6] 충돌 인지 IK 후보 — 저장 IK 재사용 또는 새로 풀기, base 고정·front-reach 필터, 도달성."""
+    args, source, source_path = st.args, st.source, st.source_path
+    positions, normals = source["positions"], source["normals"]
+    n_viewpoints = len(positions)
     print(f"[3/6] Resolving collision-aware IK candidates (seed={args.ik_seed})...")
     world_poses = PT.build_camera_poses(positions, normals, source["wd_m"])
     world = PT.build_collision_world(args.object)
@@ -401,7 +420,19 @@ def main() -> int:
           f"collision candidates removed: {removed_collision}")
     if not np.any(reachable):
         raise RuntimeError("No reachable viewpoints remain after IK/collision filtering")
+    st.joint_lower = joint_lower
+    st.joint_upper = joint_upper
+    st.joint_periods = joint_periods
+    st.wrist3_fixed = wrist3_fixed
+    st.representatives_raw = representatives_raw
+    st.candidate_metadata_raw = candidate_metadata_raw
+    st.candidate_counts_raw = candidate_counts_raw
+    st.reachable = reachable
 
+def _stage_prune(st: _SolveState):
+    """[4/6] 도달 가능한 점으로 유도한 Delaunay 성분과 후보 상한(K) 적용·가지치기."""
+    args, graph_edges, reachable, representatives_raw, candidate_metadata_raw, candidate_counts_raw, joint_weights, joint_periods = st.args, st.graph_edges, st.reachable, st.representatives_raw, st.candidate_metadata_raw, st.candidate_counts_raw, st.joint_weights, st.joint_periods
+    n_viewpoints = len(st.source["positions"])
     print("[4/6] Recomputing induced Delaunay components...")
     induced_edges, component_id, components = induce_adjacency(graph_edges, reachable)
     print(f"  {len(components)} components after dropping unreachable viewpoints")
@@ -429,7 +460,19 @@ def main() -> int:
     print(f"  Candidate pruning: {int(candidate_counts_raw.sum())} raw -> "
           f"{int(candidate_counts.sum())} retained, {prune_seconds:.2f}s "
           f"({len(induced_edges)} undirected edges, no reverse recomputation)")
+    st.induced_edges = induced_edges
+    st.component_id = component_id
+    st.components = components
+    st.component_caps = component_caps
+    st.representatives = representatives
+    st.candidate_metadata = candidate_metadata
+    st.candidate_counts = candidate_counts
 
+def _stage_solve_components(st: _SolveState):
+    """[5/6] 성분마다 Hamiltonian 경로 사전검사 → 단일점은 바로, 나머지는 GTSP(GLNS) 로 순서·분기 선택."""
+    args, components, component_caps, candidate_counts, candidate_counts_raw, induced_edges = (
+        st.args, st.components, st.component_caps, st.candidate_counts, st.candidate_counts_raw, st.induced_edges)
+    n_viewpoints = len(st.source['positions'])
     print("[5/6] Solving one open GTSP per component...")
     threshold_rad = np.deg2rad(args.reconfig_threshold_deg)
     component_results: list[dict] = []
@@ -465,49 +508,7 @@ def main() -> int:
                 continue
 
             if len(members) == 1:
-                viewpoint = int(members[0])
-                reps = representatives[viewpoint]
-                candidate = int(np.argmin(np.linalg.norm(
-                    periodic_joint_delta(reps - config.ROBOT_START_STATE, joint_periods)
-                    * joint_weights, axis=1,
-                )))
-                selected_single = unwrap_joint_path(
-                    reps[candidate:candidate + 1], joint_lower, joint_upper, joint_periods,
-                    threshold_rad, joint_weights=joint_weights,
-                    reference_joints=np.asarray(config.ROBOT_START_STATE, dtype=np.float64),
-                )
-                single_turns = np.zeros_like(selected_single, dtype=np.int16)
-                periodic = joint_periods > 0.0
-                single_turns[:, periodic] = np.rint(
-                    (selected_single[:, periodic] - reps[candidate:candidate + 1, periodic])
-                    / joint_periods[periodic]
-                ).astype(np.int16)
-                base.update(
-                    status="solved", reason="trivial singleton", solver_cost=0,
-                    reconfig_unit=1, reconfig_unit_base=1, reconfig_unit_any=1,
-                    forbidden_cost=1, joint_cost_scale=1000,
-                    viewpoint_order=np.array([viewpoint], dtype=np.int32),
-                    selected_candidate_index=np.array([candidate], dtype=np.int32),
-                    selected_joints=selected_single,
-                    selected_joint_turns=single_turns,
-                    edge_linf_rad=np.empty((0,)), edge_linf_base_rad=np.empty((0,)),
-                    edge_linf_wrist_rad=np.empty((0,)), edge_l2_rad=np.empty((0,)),
-                    is_reconfiguration=np.empty((0,), dtype=bool),
-                    is_reconfiguration_base=np.empty((0,), dtype=bool),
-                    is_reconfiguration_wrist=np.empty((0,), dtype=bool),
-                    num_reconfigurations=0, num_reconfigurations_base=0,
-                    num_reconfigurations_any=0, num_reconfigurations_wrist=0,
-                    objective_base_cost=0, objective_any_cost=0,
-                    objective_tilt_cost=int(round((candidate_metadata[viewpoint]["tilt_deg"][candidate] / 5.0) ** 2)),
-                    objective_joint_cost=0,
-                    selected_pose_variant=np.asarray([candidate_metadata[viewpoint]["variant"][candidate]]),
-                    selected_roll_deg=np.asarray([candidate_metadata[viewpoint]["roll_deg"][candidate]]),
-                    selected_tilt_deg=np.asarray([candidate_metadata[viewpoint]["tilt_deg"][candidate]]),
-                    selected_tilt_azimuth_deg=np.asarray([candidate_metadata[viewpoint]["tilt_azimuth_deg"][candidate]]),
-                    selected_target_position=np.asarray([candidate_metadata[viewpoint]["target_position"][candidate]]),
-                    selected_target_quaternion=np.asarray([candidate_metadata[viewpoint]["target_quaternion"][candidate]]),
-                    solver_seconds=0.0, matrix_mib=0.0,
-                )
+                base.update(_solve_singleton(st, int(members[0]), threshold_rad))
                 component_results.append(base)
                 continue
 
@@ -524,106 +525,18 @@ def main() -> int:
                 continue
 
             try:
-                problem = build_gtsp_problem(
-                    members, representatives, induced_edges, threshold_rad,
-                    joint_weights=joint_weights,
-                    candidate_tilt_costs=[
-                        np.rint((np.asarray(md["tilt_deg"]) / 5.0) ** 2).astype(np.int64)
-                        for md in candidate_metadata
-                    ],
-                    joint_periods=joint_periods,
-                )
-                instance = temp_root / f"component_{cid:03d}.gtsp"
-                tour_file = temp_root / f"component_{cid:03d}.tour.txt"
-                write_simple_gtsp(instance, problem)
-                elapsed = _run_glns(
-                    julia, args.julia_project.resolve(), instance, tour_file,
-                    args.glns_mode, args.glns_timeout, args.glns_seed + cid,
-                )
-                decoded = decode_and_validate_tour(parse_glns_tour(tour_file), problem)
-                order = decoded["viewpoint_order"]
-                candidates = decoded["candidate_order"]
-                selected_wrapped = np.stack([
-                    representatives[int(vp)][int(candidate)]
-                    for vp, candidate in zip(order, candidates)
-                ])
-                selected = unwrap_joint_path(
-                    selected_wrapped, joint_lower, joint_upper, joint_periods,
-                    threshold_rad, joint_weights=joint_weights,
-                    reference_joints=np.asarray(config.ROBOT_START_STATE, dtype=np.float64),
-                )
-                selected_turns = np.zeros_like(selected, dtype=np.int16)
-                periodic = joint_periods > 0.0
-                selected_turns[:, periodic] = np.rint(
-                    (selected[:, periodic] - selected_wrapped[:, periodic])
-                    / joint_periods[periodic]
-                ).astype(np.int16)
-                diff = np.diff(selected, axis=0)
-                absd = np.abs(diff)
-                linf_base = np.max(absd[:, base_idx_arr], axis=1)
-                linf_any = np.max(absd[:, any_idx_arr], axis=1)
-                linf = np.max(absd, axis=1)            # 6-DoF 전체(시각화/호환용)
-                weighted_l2 = np.linalg.norm(diff * joint_weights, axis=1)
-                l2 = np.linalg.norm(diff, axis=1)
-                is_reconfig_base = linf_base > threshold_rad
-                is_reconfig_any = linf_any > threshold_rad
-                is_reconfig = is_reconfig_any
-                selected_md = [candidate_metadata[int(vp)] for vp in order]
-                selected_tilt_cost = np.asarray([
-                    int(round((md["tilt_deg"][int(c)] / 5.0) ** 2))
-                    for md, c in zip(selected_md, candidates)
-                ], dtype=np.int64)
-                base.update(
-                    status="solved", solver_cost=decoded["cost"],
-                    reconfig_unit=problem["reconfig_unit"],
-                    reconfig_unit_base=problem["reconfig_unit_base"],
-                    reconfig_unit_any=problem["reconfig_unit_any"],
-                    tilt_unit=problem["tilt_unit"],
-                    forbidden_cost=problem["forbidden_cost"],
-                    joint_cost_scale=problem["joint_cost_scale"],
-                    viewpoint_order=order, selected_candidate_index=candidates,
-                    selected_joints=selected, selected_joint_turns=selected_turns,
-                    edge_linf_rad=linf,
-                    edge_linf_base_rad=linf_base, edge_linf_wrist_rad=linf_any,
-                    edge_l2_rad=l2,
-                    is_reconfiguration=is_reconfig,
-                    is_reconfiguration_base=is_reconfig_base,
-                    is_reconfiguration_wrist=is_reconfig_any,
-                    num_reconfigurations=int(is_reconfig.sum()),
-                    num_reconfigurations_base=int(is_reconfig_base.sum()),
-                    num_reconfigurations_any=int(is_reconfig_any.sum()),
-                    num_reconfigurations_wrist=int(is_reconfig_any.sum()),
-                    objective_base_cost=int(is_reconfig_base.sum()),
-                    objective_any_cost=int(is_reconfig_any.sum()),
-                    objective_tilt_cost=int(selected_tilt_cost.sum()),
-                    objective_joint_cost=int(np.rint(weighted_l2 * problem["joint_cost_scale"]).sum()),
-                    selected_pose_variant=np.asarray([
-                        md["variant"][int(c)] for md, c in zip(selected_md, candidates)]),
-                    selected_roll_deg=np.asarray([
-                        md["roll_deg"][int(c)] for md, c in zip(selected_md, candidates)]),
-                    selected_tilt_deg=np.asarray([
-                        md["tilt_deg"][int(c)] for md, c in zip(selected_md, candidates)]),
-                    selected_tilt_azimuth_deg=np.asarray([
-                        md["tilt_azimuth_deg"][int(c)] for md, c in zip(selected_md, candidates)]),
-                    selected_target_position=np.stack([
-                        md["target_position"][int(c)] for md, c in zip(selected_md, candidates)]),
-                    selected_target_quaternion=np.stack([
-                        md["target_quaternion"][int(c)] for md, c in zip(selected_md, candidates)]),
-                    solver_seconds=elapsed, matrix_mib=matrix_mib,
-                )
-                if debug_root is not None:
-                    shutil.copy2(instance, debug_root / instance.name)
-                    shutil.copy2(tour_file, debug_root / tour_file.name)
-                print(f"    SOLVED: reconfigs={int(is_reconfig.sum())} "
-                      f"(base={int(is_reconfig_base.sum())}, "
-                      f"any={int(is_reconfig_any.sum())}), "
-                      f"lifted_joints={int(np.count_nonzero(selected_turns))}, "
-                      f"cost={decoded['cost']}, {elapsed:.2f}s")
+                base.update(_solve_with_glns(st, cid, members, matrix_mib, threshold_rad, temp_root, debug_root))
             except Exception as exc:  # preserve other components and diagnostics
                 base.update(status="solver_failed", reason=str(exc), matrix_mib=matrix_mib)
                 print(f"    FAILED: {exc}")
             component_results.append(base)
+    st.output_path = output_path
+    st.component_results = component_results
 
+def _stage_write_result(st: _SolveState):
+    """[6/6] metadata(해결된 씬 스냅샷 포함) + 성분 결과를 solution.h5 로. 반환: 종료코드."""
+    args, source, source_path, joint_weights, joint_lower, joint_upper, joint_periods, wrist3_fixed, graph_edges, reachable, candidate_counts, candidate_counts_raw, induced_edges, component_id, components, component_results, output_path = st.args, st.source, st.source_path, st.joint_weights, st.joint_lower, st.joint_upper, st.joint_periods, st.wrist3_fixed, st.graph_edges, st.reachable, st.candidate_counts, st.candidate_counts_raw, st.induced_edges, st.component_id, st.components, st.component_results, st.output_path
+    n_viewpoints = len(st.source['positions'])
     print("[6/6] Writing standalone GLNS result...")
     solved = [c for c in component_results if c["status"] == "solved"]
     failed = [c for c in component_results if c["status"] != "solved"]
@@ -696,6 +609,180 @@ def main() -> int:
           f"(base={total_reconfigs_base}, any={total_reconfigs_any}), "
           f"unreachable={int((~reachable).sum())}")
     return 2 if failed else 0
+
+def _solve_singleton(st: _SolveState, viewpoint: int, threshold_rad: float) -> dict:
+    """viewpoint 하나짜리 성분 — 시작 자세에 가장 가까운 분기를 고른다(풀 것이 없다)."""
+    representatives, candidate_metadata, joint_periods, joint_weights, joint_lower, joint_upper = (
+        st.representatives, st.candidate_metadata, st.joint_periods, st.joint_weights, st.joint_lower, st.joint_upper)
+    reps = representatives[viewpoint]
+    candidate = int(np.argmin(np.linalg.norm(
+        periodic_joint_delta(reps - config.ROBOT_START_STATE, joint_periods)
+        * joint_weights, axis=1,
+    )))
+    selected_single = unwrap_joint_path(
+        reps[candidate:candidate + 1], joint_lower, joint_upper, joint_periods,
+        threshold_rad, joint_weights=joint_weights,
+        reference_joints=np.asarray(config.ROBOT_START_STATE, dtype=np.float64),
+    )
+    single_turns = np.zeros_like(selected_single, dtype=np.int16)
+    periodic = joint_periods > 0.0
+    single_turns[:, periodic] = np.rint(
+        (selected_single[:, periodic] - reps[candidate:candidate + 1, periodic])
+        / joint_periods[periodic]
+    ).astype(np.int16)
+    return dict(
+        status="solved", reason="trivial singleton", solver_cost=0,
+        reconfig_unit=1, reconfig_unit_base=1, reconfig_unit_any=1,
+        forbidden_cost=1, joint_cost_scale=1000,
+        viewpoint_order=np.array([viewpoint], dtype=np.int32),
+        selected_candidate_index=np.array([candidate], dtype=np.int32),
+        selected_joints=selected_single,
+        selected_joint_turns=single_turns,
+        edge_linf_rad=np.empty((0,)), edge_linf_base_rad=np.empty((0,)),
+        edge_linf_wrist_rad=np.empty((0,)), edge_l2_rad=np.empty((0,)),
+        is_reconfiguration=np.empty((0,), dtype=bool),
+        is_reconfiguration_base=np.empty((0,), dtype=bool),
+        is_reconfiguration_wrist=np.empty((0,), dtype=bool),
+        num_reconfigurations=0, num_reconfigurations_base=0,
+        num_reconfigurations_any=0, num_reconfigurations_wrist=0,
+        objective_base_cost=0, objective_any_cost=0,
+        objective_tilt_cost=int(round((candidate_metadata[viewpoint]["tilt_deg"][candidate] / 5.0) ** 2)),
+        objective_joint_cost=0,
+        selected_pose_variant=np.asarray([candidate_metadata[viewpoint]["variant"][candidate]]),
+        selected_roll_deg=np.asarray([candidate_metadata[viewpoint]["roll_deg"][candidate]]),
+        selected_tilt_deg=np.asarray([candidate_metadata[viewpoint]["tilt_deg"][candidate]]),
+        selected_tilt_azimuth_deg=np.asarray([candidate_metadata[viewpoint]["tilt_azimuth_deg"][candidate]]),
+        selected_target_position=np.asarray([candidate_metadata[viewpoint]["target_position"][candidate]]),
+        selected_target_quaternion=np.asarray([candidate_metadata[viewpoint]["target_quaternion"][candidate]]),
+        solver_seconds=0.0, matrix_mib=0.0,
+    )
+
+def _solve_with_glns(st: _SolveState, cid: int, members, matrix_mib: float, threshold_rad: float,
+                     temp_root: Path, debug_root) -> dict:
+    """GTSP 인스턴스를 쓰고 GLNS(Julia) 를 돌린 뒤 tour 를 관절 경로로 푼다. 실패는 예외로 — 호출자가 성분별로 기록한다."""
+    args, julia, representatives, candidate_metadata, induced_edges, joint_weights, joint_periods, joint_lower, joint_upper = st.args, st.julia, st.representatives, st.candidate_metadata, st.induced_edges, st.joint_weights, st.joint_periods, st.joint_lower, st.joint_upper
+    base_idx_arr = np.arange(3, dtype=int)     # strict objective/verifier definitions: q0:q3 base
+    any_idx_arr = np.arange(6, dtype=int)      # q0:q6 any
+    problem = build_gtsp_problem(
+        members, representatives, induced_edges, threshold_rad,
+        joint_weights=joint_weights,
+        candidate_tilt_costs=[
+            np.rint((np.asarray(md["tilt_deg"]) / 5.0) ** 2).astype(np.int64)
+            for md in candidate_metadata
+        ],
+        joint_periods=joint_periods,
+    )
+    instance = temp_root / f"component_{cid:03d}.gtsp"
+    tour_file = temp_root / f"component_{cid:03d}.tour.txt"
+    write_simple_gtsp(instance, problem)
+    elapsed = _run_glns(
+        julia, args.julia_project.resolve(), instance, tour_file,
+        args.glns_mode, args.glns_timeout, args.glns_seed + cid,
+    )
+    decoded = decode_and_validate_tour(parse_glns_tour(tour_file), problem)
+    order = decoded["viewpoint_order"]
+    candidates = decoded["candidate_order"]
+    selected_wrapped = np.stack([
+        representatives[int(vp)][int(candidate)]
+        for vp, candidate in zip(order, candidates)
+    ])
+    selected = unwrap_joint_path(
+        selected_wrapped, joint_lower, joint_upper, joint_periods,
+        threshold_rad, joint_weights=joint_weights,
+        reference_joints=np.asarray(config.ROBOT_START_STATE, dtype=np.float64),
+    )
+    selected_turns = np.zeros_like(selected, dtype=np.int16)
+    periodic = joint_periods > 0.0
+    selected_turns[:, periodic] = np.rint(
+        (selected[:, periodic] - selected_wrapped[:, periodic])
+        / joint_periods[periodic]
+    ).astype(np.int16)
+    diff = np.diff(selected, axis=0)
+    absd = np.abs(diff)
+    linf_base = np.max(absd[:, base_idx_arr], axis=1)
+    linf_any = np.max(absd[:, any_idx_arr], axis=1)
+    linf = np.max(absd, axis=1)            # 6-DoF 전체(시각화/호환용)
+    weighted_l2 = np.linalg.norm(diff * joint_weights, axis=1)
+    l2 = np.linalg.norm(diff, axis=1)
+    is_reconfig_base = linf_base > threshold_rad
+    is_reconfig_any = linf_any > threshold_rad
+    is_reconfig = is_reconfig_any
+    selected_md = [candidate_metadata[int(vp)] for vp in order]
+    selected_tilt_cost = np.asarray([
+        int(round((md["tilt_deg"][int(c)] / 5.0) ** 2))
+        for md, c in zip(selected_md, candidates)
+    ], dtype=np.int64)
+    result = dict(
+        status="solved", solver_cost=decoded["cost"],
+        reconfig_unit=problem["reconfig_unit"],
+        reconfig_unit_base=problem["reconfig_unit_base"],
+        reconfig_unit_any=problem["reconfig_unit_any"],
+        tilt_unit=problem["tilt_unit"],
+        forbidden_cost=problem["forbidden_cost"],
+        joint_cost_scale=problem["joint_cost_scale"],
+        viewpoint_order=order, selected_candidate_index=candidates,
+        selected_joints=selected, selected_joint_turns=selected_turns,
+        edge_linf_rad=linf,
+        edge_linf_base_rad=linf_base, edge_linf_wrist_rad=linf_any,
+        edge_l2_rad=l2,
+        is_reconfiguration=is_reconfig,
+        is_reconfiguration_base=is_reconfig_base,
+        is_reconfiguration_wrist=is_reconfig_any,
+        num_reconfigurations=int(is_reconfig.sum()),
+        num_reconfigurations_base=int(is_reconfig_base.sum()),
+        num_reconfigurations_any=int(is_reconfig_any.sum()),
+        num_reconfigurations_wrist=int(is_reconfig_any.sum()),
+        objective_base_cost=int(is_reconfig_base.sum()),
+        objective_any_cost=int(is_reconfig_any.sum()),
+        objective_tilt_cost=int(selected_tilt_cost.sum()),
+        objective_joint_cost=int(np.rint(weighted_l2 * problem["joint_cost_scale"]).sum()),
+        selected_pose_variant=np.asarray([
+            md["variant"][int(c)] for md, c in zip(selected_md, candidates)]),
+        selected_roll_deg=np.asarray([
+            md["roll_deg"][int(c)] for md, c in zip(selected_md, candidates)]),
+        selected_tilt_deg=np.asarray([
+            md["tilt_deg"][int(c)] for md, c in zip(selected_md, candidates)]),
+        selected_tilt_azimuth_deg=np.asarray([
+            md["tilt_azimuth_deg"][int(c)] for md, c in zip(selected_md, candidates)]),
+        selected_target_position=np.stack([
+            md["target_position"][int(c)] for md, c in zip(selected_md, candidates)]),
+        selected_target_quaternion=np.stack([
+            md["target_quaternion"][int(c)] for md, c in zip(selected_md, candidates)]),
+        solver_seconds=elapsed, matrix_mib=matrix_mib,
+    )
+    if debug_root is not None:
+        shutil.copy2(instance, debug_root / instance.name)
+        shutil.copy2(tour_file, debug_root / tour_file.name)
+    print(f"    SOLVED: reconfigs={int(is_reconfig.sum())} "
+          f"(base={int(is_reconfig_base.sum())}, "
+          f"any={int(is_reconfig_any.sum())}), "
+          f"lifted_joints={int(np.count_nonzero(selected_turns))}, "
+          f"cost={decoded['cost']}, {elapsed:.2f}s")
+    return result
+
+def main() -> int:
+    args = _parse_args()
+    apply_object_pose(args, config)
+
+    # Resolve the joint-differentiated reconfiguration cost. --uniform-reconfig
+    # collapses both tiers into a single 6-DoF binary with even L2 weights (the
+    # legacy behaviour) for A/B comparison.
+    joint_weights = np.asarray(
+        args.joint_weights if args.joint_weights is not None else DEFAULT_JOINT_WEIGHTS,
+        dtype=np.float64,
+    )
+    # 계층 순위(base 개수 → 6축 개수 → tilt → 가중 L2)는 build_gtsp_problem 에 고정돼 있다.
+    # 여기서 조절할 수 있는 것은 최하위 동점-깨기 가중치뿐이라, 그것만 보고한다.
+    print(f"  Cost tie-break L2 weights = {joint_weights.round(3).tolist()}")
+
+    source_path = (args.viewpoints.resolve() if args.viewpoints is not None
+                   else config.resolve_viewpoint_path(args.object, args.num_viewpoints).resolve())
+    st = _SolveState(args=args, source_path=source_path, joint_weights=joint_weights)
+    _stage_environment_and_graph(st)
+    _stage_ik_candidates(st)
+    _stage_prune(st)
+    _stage_solve_components(st)
+    return _stage_write_result(st)
 
 
 if __name__ == "__main__":

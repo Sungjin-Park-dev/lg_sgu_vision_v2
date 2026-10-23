@@ -36,7 +36,7 @@ viewpoint 1개짜리 성분도 join 에 포함한다 — 예전에는 건너뛰�
 from __future__ import annotations
 
 import argparse
-import json
+from dataclasses import dataclass
 import sys
 from pathlib import Path
 
@@ -54,21 +54,7 @@ from core.glns.joining import (  # noqa: E402
     join_components,
     plan_home_transitions,
 )
-from core.glns.storage import read_result_hdf5  # noqa: E402
-
-
-def _decode(value):
-    """h5 attr(JSON 문자열/바이트/numpy 스칼라)을 파이썬 값으로 복원."""
-    if isinstance(value, bytes):
-        value = value.decode("utf-8", "replace")
-    if isinstance(value, str):
-        try:
-            return json.loads(value)
-        except json.JSONDecodeError:
-            return value
-    if isinstance(value, np.generic):
-        return value.item()
-    return value
+from core.glns.storage import decode_attr, read_result_hdf5  # noqa: E402
 
 
 def _parse_args() -> argparse.Namespace:
@@ -308,38 +294,57 @@ def _verify_component(component, *, robot_cfg, world_config, reconfig_rad, wd_m,
 # Component joining: order → seam transits → stitch one continuous trajectory
 # =========================================================================
 
-def main() -> int:
-    args = _parse_args()
-    out_dir = args.output_dir if args.output_dir is not None else args.result.parent
-    out_dir.mkdir(parents=True, exist_ok=True)
+@dataclass
+class _VerifyState:
+    """main 의 단계 사이를 흐르는 값 — 어느 단계가 채우는지 주석에."""
+    args: argparse.Namespace
+    out_dir: Path
+    result: dict = None    # 복원
+    meta: dict = None    # 복원
+    object_name: str = None    # 복원
+    object_position: np.ndarray = None    # 복원
+    object_quat: np.ndarray = None    # 복원
+    wd_m: float = None    # 복원
+    reconfig_deg: float = None    # 복원
+    reconfig_rad: float = None    # 복원
+    roll_augmented: bool = None    # 복원
+    robot_cfg: dict = None    # 준비
+    world_config: object = None    # 준비
+    home_q: np.ndarray = None    # 준비
+    joined_stem: str = None    # 준비
+    motion_planner: object = None    # 준비
+    rows: list = None    # 성분 검증
+    join_inputs: list = None    # 성분 검증
+    joined_cids: set = None    # 성분 검증
+    all_clean: bool = None    # 요약
+    covered_total: int = None    # 요약
+    expected_total: int = None    # 요약
+    missing_total: int = None    # 요약
 
-    print("=" * 64)
-    print("VERIFY GLNS TRAJECTORY (collision-aware, per component)")
-    print("=" * 64)
 
-    # 충돌 게이트가 시간을 매기기 전에만 반영되면 된다. 여기가 그 앞이다.
-    PT.apply_timing_cli(args)
-
+def _restore_world(st: _VerifyState):
+    """해 h5 의 metadata 로 solve 당시의 씬 스냅샷·물체 pose·작업거리를 되살린다(--scene 은 실험용 override)."""
+    args, out_dir = st.args, st.out_dir
     result = read_result_hdf5(args.result)
     meta = result["metadata"]
-    object_name = args.object if args.object else _decode(meta["object"])
-    object_position = np.asarray(_decode(meta["object_position"]), dtype=np.float64)
-    object_quat = np.asarray(_decode(meta["object_quat_wxyz"]), dtype=np.float64)
-    wd_m = float(_decode(meta["working_distance_m"]))
-    reconfig_deg = float(_decode(meta["reconfig_threshold_deg"]))
+    object_name = args.object if args.object else decode_attr(meta["object"])
+    object_position = np.asarray(decode_attr(meta["object_position"]), dtype=np.float64)
+    object_quat = np.asarray(decode_attr(meta["object_quat_wxyz"]), dtype=np.float64)
+    wd_m = float(decode_attr(meta["working_distance_m"]))
+    reconfig_deg = float(decode_attr(meta["reconfig_threshold_deg"]))
     reconfig_rad = np.deg2rad(reconfig_deg)
-    roll_augmented = bool(_decode(meta.get("roll_augmented", False)))
+    roll_augmented = bool(decode_attr(meta.get("roll_augmented", False)))
 
     # GLNS IK 가 풀린 바로 그 world 를 재현한다. 물체 pose 만으로는 부족하다 — 씬(테이블/벽/
     # 지그)이 바뀌면 같은 해라도 다른 월드에서 검증하게 된다. 그래서 h5 에 박제된 **스냅샷**을
     # 쓴다(이름이 아니라). solve 이후 YAML 이 편집돼도 검증은 같은 셀을 본다.
-    snap = _decode(meta["scene"]) if "scene" in meta else None
+    snap = decode_attr(meta["scene"]) if "scene" in meta else None
     if args.scene is not None:
         # 명시 override 는 재현이 아니라 실험이다 — 조용히 다른 셀로 검증하지 않도록 알린다.
         config.load_scene(args.scene)
         if snap is not None:
             print(f"  WARNING: --scene {args.scene} overrides the scene baked into the h5 "
-                  f"('{_decode(meta.get('scene_name', '?'))}') — "
+                  f"('{decode_attr(meta.get('scene_name', '?'))}') — "
                   f"this solution was NOT solved in that scene")
     elif snap is not None:
         config.load_scene_snapshot(snap)
@@ -356,50 +361,54 @@ def main() -> int:
           f"   roll_augmented: {roll_augmented}")
     print(f"Output:   {out_dir}")
     print()
+    st.result = result
+    st.meta = meta
+    st.object_name = object_name
+    st.object_position = object_position
+    st.object_quat = object_quat
+    st.wd_m = wd_m
+    st.reconfig_deg = reconfig_deg
+    st.reconfig_rad = reconfig_rad
+    st.roll_augmented = roll_augmented
 
-    robot_cfg = PT.resolve_robot_config(PT.ROBOT_CONFIG)
-    world_config = PT.build_collision_world(object_name)
-    home_q = np.asarray(config.ROBOT_START_STATE, dtype=np.float64)
-
-    # 스캔 산출물 이름 — --tag 가 있으면 scan_<tag>(보통 tag = 실행 시각), 없으면 scan (덮어씀).
-    joined_stem = f"scan_{args.tag}" if args.tag else "scan"
-
-    scan_joints = None
-    if args.home_transitions_only:
-        scan_npz = out_dir / f"{joined_stem}.npz"
-        if not scan_npz.exists():
-            print(f"HOME TRANSITIONS FAILED: scan trajectory not found: {scan_npz}")
-            return 2
-        if scan_npz.stat().st_mtime_ns < args.result.stat().st_mtime_ns:
-            print("HOME TRANSITIONS FAILED: joined scan is older than the GLNS result; "
-                  "run Plan scan motion first.")
-            return 2
-        with np.load(scan_npz) as scan_data:
-            scan_joints = np.asarray(scan_data["joints"], dtype=np.float64)
+def _plan_home_transitions_only(st: _VerifyState) -> int:
+    """--home-transitions-only: 기존 스캔 궤적(scan_<tag>.npz)의 양 끝과 HOME 사이만 계획한다. 반환: 종료코드."""
+    args, out_dir, joined_stem, home_q, robot_cfg, world_config, wd_m, reconfig_rad = st.args, st.out_dir, st.joined_stem, st.home_q, st.robot_cfg, st.world_config, st.wd_m, st.reconfig_rad
+    scan_npz = out_dir / f"{joined_stem}.npz"
+    if not scan_npz.exists():
+        print(f"HOME TRANSITIONS FAILED: scan trajectory not found: {scan_npz}")
+        return 2
+    if scan_npz.stat().st_mtime_ns < args.result.stat().st_mtime_ns:
+        print("HOME TRANSITIONS FAILED: joined scan is older than the GLNS result; "
+              "run Plan scan motion first.")
+        return 2
+    with np.load(scan_npz) as scan_data:
+        scan_joints = np.asarray(scan_data["joints"], dtype=np.float64)
     motion_planner = PT.build_reconfig_motion_planner(robot_cfg, world_config)
+    print("-" * 64)
+    print("PLAN HOME TRANSITIONS (scan trajectory remains unchanged)")
+    home_results = plan_home_transitions(
+        scan_joints, home_q, robot_cfg=robot_cfg, world_config=world_config,
+        wd_m=wd_m, spacing=args.spacing, reconfig_rad=reconfig_rad,
+        enable_via_ladder=not args.no_via, motion_planner=motion_planner,
+        out_dir=out_dir, transitions=args.home_transition,
+    )
+    all_home_ok = True
+    for item in home_results:
+        if not item["ok"]:
+            all_home_ok = False
+            print(f"  {item['label']}: FAILED (no collision-free route)")
+            continue
+        gate = item["gate"]
+        print(f"  {item['label']}: OK [{item['route']}], "
+              f"{gate['n_waypoints']} waypoints, time={gate['total_time']:.1f}s")
+        print(f"    CSV: {gate['csv']}")
+    print("=" * 64)
+    return 0 if all_home_ok else 2
 
-    if args.home_transitions_only:
-        print("-" * 64)
-        print("PLAN HOME TRANSITIONS (scan trajectory remains unchanged)")
-        home_results = plan_home_transitions(
-            scan_joints, home_q, robot_cfg=robot_cfg, world_config=world_config,
-            wd_m=wd_m, spacing=args.spacing, reconfig_rad=reconfig_rad,
-            enable_via_ladder=not args.no_via, motion_planner=motion_planner,
-            out_dir=out_dir, transitions=args.home_transition,
-        )
-        all_home_ok = True
-        for item in home_results:
-            if not item["ok"]:
-                all_home_ok = False
-                print(f"  {item['label']}: FAILED (no collision-free route)")
-                continue
-            gate = item["gate"]
-            print(f"  {item['label']}: OK [{item['route']}], "
-                  f"{gate['n_waypoints']} waypoints, time={gate['total_time']:.1f}s")
-            print(f"    CSV: {gate['csv']}")
-        print("=" * 64)
-        return 0 if all_home_ok else 2
-
+def _verify_components(st: _VerifyState):
+    """성분마다 GLNS 순서를 충돌-free 이동으로 바꾼다(단일점은 그대로). 충돌-free 인 것만 join 대상."""
+    args, result, robot_cfg, world_config, reconfig_rad, wd_m, motion_planner = st.args, st.result, st.robot_cfg, st.world_config, st.reconfig_rad, st.wd_m, st.motion_planner
     rows = []
     join_inputs = []   # 충돌-free 성분(joined 대상): final_traj/endpoints
     joined_cids = set()   # 실제로 joined 에 들어간 성분 — 전역 커버리지 판정의 기준
@@ -463,7 +472,13 @@ def main() -> int:
                 "final_kinds": res.get("final_kinds"),
                 "entry": res["entry"], "exit": res["exit"],
             })
+    st.rows = rows
+    st.join_inputs = join_inputs
+    st.joined_cids = joined_cids
 
+def _print_summary(st: _VerifyState):
+    """성분 표와 전역 커버리지(viewpoint 단위 — 성분이 통째로 빠져도 드러나게)."""
+    rows, joined_cids = st.rows, st.joined_cids
     # --- 요약 ---
     print("=" * 64)
     print("SUMMARY")
@@ -506,69 +521,105 @@ def main() -> int:
               "component, or a stretch where the collision-aware motion could not "
               "preserve the GLNS path (scan-edge collision / transit failure).")
     print("=" * 64)
+    st.all_clean = all_clean
+    st.covered_total = covered_total
+    st.expected_total = expected_total
+    st.missing_total = missing_total
 
-    # --- 성분 연결: 하나의 연속 실행 궤적(scan_<시각>.csv) ---
-    if args.join:
-        print("JOIN COMPONENTS -> single continuous trajectory")
-        print("-" * 64)
-        if args.require_full_coverage and missing_total:
-            (out_dir / f"{joined_stem}.csv").unlink(missing_ok=True)
-            (out_dir / f"{joined_stem}.npz").unlink(missing_ok=True)
-            print(f"  FAIL - --require-full-coverage: {missing_total} viewpoint(s) "
-                  f"missing from joined ({covered_total}/{expected_total}); not written.")
+def _join_components(st: _VerifyState):
+    """--join: 충돌-free 성분들을 seam transit 으로 잇는 실행 궤적 하나(scan_<tag>.csv). 반환: 종료코드 또는 None(계속)."""
+    args, out_dir, joined_stem, join_inputs, missing_total, covered_total, expected_total, object_name, object_position, object_quat, wd_m, reconfig_deg, home_q, robot_cfg, world_config, reconfig_rad, motion_planner = st.args, st.out_dir, st.joined_stem, st.join_inputs, st.missing_total, st.covered_total, st.expected_total, st.object_name, st.object_position, st.object_quat, st.wd_m, st.reconfig_deg, st.home_q, st.robot_cfg, st.world_config, st.reconfig_rad, st.motion_planner
+    print("JOIN COMPONENTS -> single continuous trajectory")
+    print("-" * 64)
+    if args.require_full_coverage and missing_total:
+        (out_dir / f"{joined_stem}.csv").unlink(missing_ok=True)
+        (out_dir / f"{joined_stem}.npz").unlink(missing_ok=True)
+        print(f"  FAIL - --require-full-coverage: {missing_total} viewpoint(s) "
+              f"missing from joined ({covered_total}/{expected_total}); not written.")
+        print("=" * 64)
+        return 1
+    if not join_inputs:
+        print("  no collision-free component to join - joined not written.")
+        print("=" * 64)
+    else:
+        joined_csv = out_dir / f"{joined_stem}.csv"
+        # 파일명이 더 이상 생성 조건을 담지 않으므로 npz sidecar 에 남긴다
+        # (예전 DP 가 trajectory_dp_ee_s0010_… 로 인코딩하던 정보의 자리).
+        joined_meta = {
+            "source_solution": str(args.result),
+            "object": object_name,
+            "object_position": object_position.tolist(),
+            "object_quat_wxyz": object_quat.tolist(),
+            "working_distance_mm": wd_m * 1000.0,
+            "spacing_m": args.spacing,
+            "reconfig_threshold_deg": reconfig_deg,
+            "order_strategy": args.order,
+            "home_bracket": bool(args.home_bracket),
+            "coverage": [covered_total, expected_total],
+        }
+        try:
+            jr = join_components(
+                join_inputs, home_q, robot_cfg=robot_cfg, world_config=world_config,
+                wd_m=wd_m, spacing=args.spacing,
+                reconfig_rad=reconfig_rad, enable_via_ladder=not args.no_via,
+                home_bracket=args.home_bracket, order_strategy=args.order,
+                out_csv=joined_csv, motion_planner=motion_planner,
+                meta=joined_meta,
+            )
+        except SeamFailure as exc:
+            print(f"  SEAM FAILED: {exc} - cannot bridge (via-home included). joined not written.")
             print("=" * 64)
-            return 1
-        if not join_inputs:
-            print("  no collision-free component to join - joined not written.")
+            return 2
+        hb = args.home_bracket
+        seq = (["HOME"] if hb else []) + [jr["order_desc"]] + (["HOME"] if hb else [])
+        print(f"  order({args.order}): {' -> '.join(seq)}")
+        print(f"  seams {jr['n_seams']}: routes={jr['seam_routes']}")
+        g = jr["gate"]
+        if g["collision_free"]:
+            print(f"  -> OK (collision-free), {g['n_waypoints']} waypoints, "
+                  f"time={g['total_time']:.1f}s "
+                  f"(scan={g['total_time'] - g['transit_time']:.1f}s, "
+                  f"transit={g['transit_time']:.1f}s; joint vel/acc vs limit "
+                  f"{g['max_joint_vel_ratio']:.2f}/{g['max_joint_acc_ratio']:.2f})")
+            print(f"  CSV: {g['csv']}")
             print("=" * 64)
         else:
-            joined_csv = out_dir / f"{joined_stem}.csv"
-            # 파일명이 더 이상 생성 조건을 담지 않으므로 npz sidecar 에 남긴다
-            # (예전 DP 가 trajectory_dp_ee_s0010_… 로 인코딩하던 정보의 자리).
-            joined_meta = {
-                "source_solution": str(args.result),
-                "object": object_name,
-                "object_position": object_position.tolist(),
-                "object_quat_wxyz": object_quat.tolist(),
-                "working_distance_mm": wd_m * 1000.0,
-                "spacing_m": args.spacing,
-                "reconfig_threshold_deg": reconfig_deg,
-                "order_strategy": args.order,
-                "home_bracket": bool(args.home_bracket),
-                "coverage": [covered_total, expected_total],
-            }
-            try:
-                jr = join_components(
-                    join_inputs, home_q, robot_cfg=robot_cfg, world_config=world_config,
-                    wd_m=wd_m, spacing=args.spacing,
-                    reconfig_rad=reconfig_rad, enable_via_ladder=not args.no_via,
-                    home_bracket=args.home_bracket, order_strategy=args.order,
-                    out_csv=joined_csv, motion_planner=motion_planner,
-                    meta=joined_meta,
-                )
-            except SeamFailure as exc:
-                print(f"  SEAM FAILED: {exc} - cannot bridge (via-home included). joined not written.")
-                print("=" * 64)
-                return 2
-            hb = args.home_bracket
-            seq = (["HOME"] if hb else []) + [jr["order_desc"]] + (["HOME"] if hb else [])
-            print(f"  order({args.order}): {' -> '.join(seq)}")
-            print(f"  seams {jr['n_seams']}: routes={jr['seam_routes']}")
-            g = jr["gate"]
-            if g["collision_free"]:
-                print(f"  -> OK (collision-free), {g['n_waypoints']} waypoints, "
-                      f"time={g['total_time']:.1f}s "
-                      f"(scan={g['total_time'] - g['transit_time']:.1f}s, "
-                      f"transit={g['transit_time']:.1f}s; joint vel/acc vs limit "
-                      f"{g['max_joint_vel_ratio']:.2f}/{g['max_joint_acc_ratio']:.2f})")
-                print(f"  CSV: {g['csv']}")
-                print("=" * 64)
-            else:
-                print(f"  -> FAIL - {g['n_collisions']} colliding dense waypoints; joined not saved")
-                print("=" * 64)
-                return 1
+            print(f"  -> FAIL - {g['n_collisions']} colliding dense waypoints; joined not saved")
+            print("=" * 64)
+            return 1
+    return None
 
-    return 0 if all_clean else 1
+def main() -> int:
+    args = _parse_args()
+    out_dir = args.output_dir if args.output_dir is not None else args.result.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    print("=" * 64)
+    print("VERIFY GLNS TRAJECTORY (collision-aware, per component)")
+    print("=" * 64)
+
+    # 충돌 게이트가 시간을 매기기 전에만 반영되면 된다. 여기가 그 앞이다.
+    PT.apply_timing_cli(args)
+
+    st = _VerifyState(args=args, out_dir=out_dir)
+    _restore_world(st)
+    robot_cfg = PT.resolve_robot_config(PT.ROBOT_CONFIG)
+    world_config = PT.build_collision_world(st.object_name)
+    home_q = np.asarray(config.ROBOT_START_STATE, dtype=np.float64)
+
+    # 스캔 산출물 이름 — --tag 가 있으면 scan_<tag>(보통 tag = 실행 시각), 없으면 scan (덮어씀).
+    joined_stem = f"scan_{args.tag}" if args.tag else "scan"
+    st.robot_cfg, st.world_config, st.home_q, st.joined_stem = robot_cfg, world_config, home_q, joined_stem
+    if args.home_transitions_only:
+        return _plan_home_transitions_only(st)
+    st.motion_planner = PT.build_reconfig_motion_planner(robot_cfg, world_config)
+    _verify_components(st)
+    _print_summary(st)
+    if args.join:
+        rc = _join_components(st)
+        if rc is not None:
+            return rc
+    return 0 if st.all_clean else 1
 
 
 if __name__ == "__main__":
