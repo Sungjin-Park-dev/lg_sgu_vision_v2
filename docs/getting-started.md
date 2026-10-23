@@ -43,6 +43,9 @@ uv run scripts/apps/trajectory_studio.py
 uv run scripts/apps/isaac_pipeline.py
 ```
 
+실물 손목 카메라로 도면 없는 물체를 복원하는 Reconstruction Studio 는 별도 컨테이너(`ros2-jazzy-piper`)에서
+실행한다 — [PiPER 실제 스캔](workflows/piper-real-scan.md).
+
 구체적인 동작 과정은 워크플로 문서를 참고한다.
 
 | 앱 | 워크플로 |
@@ -50,6 +53,7 @@ uv run scripts/apps/isaac_pipeline.py
 | Viewpoint Studio | [뷰포인트 만들기](workflows/create-viewpoints.md) |
 | Trajectory Studio | [궤적 계획하기](workflows/plan-trajectory.md) |
 | Isaac Pipeline | [시뮬레이션과 미리보기](workflows/simulate-and-preview.md) · [로봇에서 실행하기](workflows/execute-on-robot.md) |
+| Reconstruction Studio | [PiPER 실제 스캔](workflows/piper-real-scan.md) |
 
 ## 3. 기본 데이터 흐름
 

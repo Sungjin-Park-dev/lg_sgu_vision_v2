@@ -1,10 +1,10 @@
 # 구조와 데이터 흐름
 
-사용자는 `scripts/apps/`의 세 앱을 실행한다. 앱은 `core`를 import하거나 독립 프로세스로 호출한다.
+사용자는 `scripts/apps/`의 네 앱을 실행한다. 앱은 `core`를 import하거나 독립 프로세스로 호출한다.
 
 ```text
 scripts/
-├── apps/       사용자 GUI 3개
+├── apps/       사용자 GUI 4개 (viser 3 + Isaac 1)
 ├── core/       viewpoint, trajectory, glns, reconstruction, isaac 엔진
 ├── common/     공유 설정과 수학 함수
 ├── setup/      mesh와 USD 준비 도구

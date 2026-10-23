@@ -1,6 +1,6 @@
 # 내부 CLI
 
-일반 사용자는 세 앱을 실행하면 된다. 아래 CLI는 자동화, 디버깅과 개발 검증용이다.
+일반 사용자는 네 앱을 실행하면 된다. 아래 CLI는 자동화, 디버깅과 개발 검증용이다.
 
 | 역할 | 경로 |
 |---|---|
@@ -27,7 +27,7 @@ uv run --no-sync scripts/core/glns/verify.py --help
 
 ## `--scene` (공통)
 
-셀 기하를 고르는 플래그. 위 CLI 전부와 세 앱, `setup/prepare_object_mesh.py reorient` 가 받는다.
+셀 기하를 고르는 플래그. 위 CLI 전부와 UR20 앱 셋(복원 스튜디오는 자체 YAML 을 쓴다), `setup/prepare_object_mesh.py reorient` 가 받는다.
 값은 씬 이름(`workcell/scenes/{이름}.yaml`) 또는 YAML 경로이고, 기본값은 `sim_default`.
 스키마는 [configuration.md](configuration.md#씬-장애물물체-배치) 참고.
 
