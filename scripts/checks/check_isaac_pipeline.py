@@ -9,7 +9,7 @@ isaac_pipeline.py 는 자동 테스트가 없고 UI 로그(_append_log)가 omni.
 
 사용 (Isaac 디스플레이 필요 — 컨테이너/Wayland 호스트는 docs/guides/troubleshooting.md):
     DISPLAY=:0 OMNI_KIT_ACCEPT_EULA=YES PYTHONUNBUFFERED=1 \
-      uv run --no-sync scripts/checks/check_isaac_pipeline.py [--full]
+      uv run --no-sync scripts/checks/check_isaac_pipeline.py [--scan] [--full]
 """
 import sys, time, traceback
 from pathlib import Path
@@ -21,6 +21,7 @@ from common import config as cfg, scene_config
 urctl = ip.urctl
 
 FULL = "--full" in sys.argv
+SCAN = "--scan" in sys.argv      # Scan Object 전체(계획→촬영→복원, 수 분) — data/sample/scan/smoke 에 남는다
 args = ip.parse_args(["--object", "sample", "--mode", "sim", "--pipeline-mode", "inspection"])
 scene_config.apply_cli(args, cfg)
 simulation_app = urctl.start_sim(headless=False)
@@ -63,7 +64,7 @@ def run(name, fn, settle=3):
         steps(1); flush_log(name, start)
         print(f"[smoke] ✗ {name}: {type(exc).__name__}: {exc}", flush=True); traceback.print_exc(); fails.append(name)
 def wait_runners(name, timeout):
-    runners = [w._ik_runner, w._gen_runner, w._pub_runner, w._scan_runner, w._ctrl_runner]
+    runners = [w._ik_runner, w._gen_runner, w._pub_runner, w.scan.runner, w._ctrl_runner]
     t0 = time.time(); start = len(w._log_lines)
     while any(r.running for r in runners) and time.time() - t0 < timeout:
         steps(1)
@@ -86,9 +87,9 @@ run("toggle_fov(preview)", lambda: w._on_toggle_fov("preview"))
 run("toggle_range(preview)", lambda: w._on_toggle_range("preview"))
 run("show_collision_spheres", w._on_show_collision_spheres)
 run("clear_collision_spheres", w._on_clear_collision_spheres)
-run("scan_roi_at_placement", w._on_scan_roi_at_placement)
-run("update_scan_roi", w._on_update_scan_roi)
-run("hide_scan_roi", w._on_hide_scan_roi)
+run("scan.on_roi_at_placement", w.scan.on_roi_at_placement)
+run("scan.on_update_roi", w.scan.on_update_roi)
+run("scan.on_hide_roi", w.scan.on_hide_roi)
 run("show_aruco_marker", w._on_show_aruco_marker)
 run("hide_aruco_marker", w._on_hide_aruco_marker)
 w._csv_path_model.set_value(str(csv))
@@ -103,6 +104,22 @@ run("check_ik_reachability", w._on_check_ik_reachability)
 wait_runners("check_ik", 600)
 run("plan_home_transition(approach)", lambda: w._on_plan_home_transition("approach"))
 wait_runners("plan_move", 600)
+if SCAN:
+    w._fields["scan_name"].set_value("smoke")
+    run("scan.on_scan", w.scan.on_scan)
+    t0 = time.time(); start = len(w._log_lines)
+    while w.scan.running and time.time() - t0 < 900:
+        steps(1)
+        if len(w._log_lines) > start: start = flush_log("scan", start)
+    steps(3); flush_log("scan", start)
+    if w.scan.running:
+        print("[smoke] ✗ scan: still running after 900s", flush=True); fails.append("scan:timeout"); w.scan.on_cancel()
+    else:
+        print(f"[smoke] scan finished in {time.time()-t0:.0f}s — status: {w.scan.status_label.text}", flush=True)
+        if not (ROOT / "data/sample/scan/smoke/recon.ply").exists():
+            print("[smoke] ✗ scan: recon.ply missing", flush=True); fails.append("scan:no-recon")
+    run("scan.on_show_result", w.scan.on_show_result)
+    run("scan.on_hide_result", w.scan.on_hide_result)
 if FULL:
     run("generate(GLNS solve+verify)", w._on_generate)
     wait_runners("generate", 1500)
