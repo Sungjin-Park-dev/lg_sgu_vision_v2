@@ -1,16 +1,12 @@
 #!/usr/bin/env python3
-"""CLI for surface viewpoint generation + Delaunay adjacency."""
+"""CLI for viewpoint generation (surface FPS or CAD faces) + Delaunay adjacency."""
 
 from __future__ import annotations
 
 import argparse
-import os
 import sys
-import time
 from datetime import datetime
 from pathlib import Path
-
-import numpy as np
 
 SCRIPTS_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS_ROOT))
@@ -22,9 +18,13 @@ from core.viewpoint import (  # noqa: E402
     DEFAULT_DELAUNAY_MAX_NORMAL_ANGLE_DEG,
     DEFAULT_DELAUNAY_NEIGHBORS,
     ViewpointGenParams,
-    generate_viewpoints_core,
+    brep,
+    cad_pipeline,
+    finish_viewpoints,
     load_meshes,
+    prepare_viewpoints,
     save_viewpoints_hdf5,
+    select,
 )
 
 def parse_arguments() -> argparse.Namespace:
@@ -91,9 +91,21 @@ Examples:
 
     # --- Clustering ---
     # --- Sampling / Ordering ---
-    # 샘플링은 표면 FPS 하나뿐이다 — grid(PCA 평면 투영) 모드는 제거했다.
+    # 샘플러 둘: 삼각형 표면 FPS(기본) 와 STEP 의 B-rep 면 격자(cad). grid(PCA 평면 투영) 는 제거했다.
+    parser.add_argument('--sampler', choices=['surface', 'cad'], default='surface',
+                        help='surface = 메시 표면 FPS (기본) / cad = STEP 의 B-rep 면 위 격자 '
+                             '(--mesh 가 .stp/.step 이어야 한다; viewpoint_studio 의 "CAD faces")')
     parser.add_argument('--surface-spacing', type=float, default=None,
-                        help='FPS 목표 표면 간격 mm (기본: FOV 작은 축)')
+                        help='[surface] FPS 목표 표면 간격 mm (기본: FOV 작은 축)')
+    parser.add_argument('--fillet-skip-mm', type=float, default=brep.DEFAULT_FILLET_MAX_RADIUS_MM,
+                        help='[cad] 이 반지름 이하의 필렛(둥근 모서리) 면은 건너뛴다 — 이웃 샷이 덮는다')
+    parser.add_argument('--selection', choices=['none', 'greedy'], default='none',
+                        help='[cad] none = 샘플러 그대로 / greedy = 구멍 후보를 더한 뒤 커버리지 목표를 '
+                             '만족하는 최소 집합을 고른다')
+    parser.add_argument('--selection-target', type=float, default=1.0,
+                        help='[cad] greedy 의 커버리지 목표 (0~1, 기본 1.0)')
+    parser.add_argument('--coverage', action='store_true',
+                        help='[cad] 면별 커버리지를 계산해 출력·metadata 에 남긴다')
     # --- Viewpoint adjacency (future GLNS constraint graph) ---
     parser.add_argument('--no-delaunay', action='store_true',
                         help='로컬 표면 Delaunay 인접 그래프 생성/저장을 비활성화')
@@ -226,11 +238,38 @@ def main():
     )
 
     # ------------------------------------------------------------------
-    # 생성 코어 호출 → 저장
+    # 샘플링 → 그래프 → 저장. 두 샘플러가 같은 마무리(finish_viewpoints)를 지난다.
     # ------------------------------------------------------------------
     # hull·가림체는 자르기 전 **전체** 메시다 — 선택한 조각의 hull 은 물체의 hull 이 아니고,
     # 부품만 가림체로 쓰면 지그가 가리는 시야를 놓친다.
-    res = generate_viewpoints_core(target_mesh, params, occluder_mesh=mesh)
+    align = "none" if args.no_mesh_align else "auto"
+    if args.sampler == "cad":
+        if not cad_pipeline.is_step(input_path):
+            print(f"Error: --sampler cad 는 STEP 소스가 필요하다 (--mesh x.stp). 지금: {input_path}")
+            return 1
+        opts = cad_pipeline.CadSampleOptions(
+            overlap=params.overlap_ratio, fillet_skip_mm=args.fillet_skip_mm,
+            tol_linear=args.mesh_tol if args.mesh_tol is not None else float(DEFAULT_STEP_TOL_LINEAR),
+            align=align, part_name=args.part,
+            selection_mode=(select.SELECTION_GREEDY if args.selection == "greedy"
+                            else select.SELECTION_NONE),
+            selection_target=args.selection_target, coverage=args.coverage)
+        surface = cad_pipeline.sample_cad_faces(
+            input_path, params, mesh, opts,
+            reference_mesh=cad_pipeline.reference_mesh_for(args.object))
+        method = cad_pipeline.METHOD_BREP
+        extra = ""
+        if surface.get("hole_candidates"):
+            extra += f" · 구멍 후보 {surface['hole_candidates']}개"
+        if surface.get("candidate_count", 0) != len(surface["positions"]):
+            extra += f" · 후보 {surface['candidate_count']}개에서 선택"
+        summary = cad_pipeline.coverage_summary(surface).replace("**", "")
+        print(f"  CAD faces: {len(surface['positions'])} viewpoints{extra}"
+              + (f"\n  {summary}" if summary else ""))
+    else:
+        surface = prepare_viewpoints(target_mesh, params, occluder_mesh=mesh)
+        method = cad_pipeline.METHOD_SURFACE
+    res = finish_viewpoints(surface, params)
 
     # 9. Save to HDF5
     if args.dry_run:
@@ -249,21 +288,16 @@ def main():
         # config 가 아니라 params 에서 — 안 그러면 --working-distance 120 으로 만든 h5 가
         # 250 이라고 주장하고, 그걸 읽는 IK/궤적/Isaac 이 전부 250 으로 계획한다.
         camera_spec = params.camera_spec
+        # 샘플러·선택·검사 한계 키는 viewpoint_studio 의 Save 와 같은 함수가 만든다.
         metadata = {
             'timestamp': datetime.now().isoformat(),
             'input_mesh': str(input_path),
-            'method': 'surface',
-            'sampling_mode': 'surface',
-            'surface_spacing_mm': params.surface_spacing_mm if params.surface_spacing_mm
-                else min(res.row_spacing_m, res.col_spacing_m) * 1000.0,
-            'row_spacing_mm': res.row_spacing_m * 1000.0,
-            'col_spacing_mm': res.col_spacing_m * 1000.0,
-            # overlap 은 카메라 스펙이 아니라 샘플링 파라미터라 camera_spec 이 아닌 여기 —
-            # viewpoint_studio 의 저장 경로와 같은 키/단위(0~1)를 쓴다.
-            'overlap_ratio': params.overlap_ratio,
-            # 방문 순서가 없으므로 '경로 길이' 도 없다. greedy NN 베이스라인만 남긴다 —
-            # 실행 순서가 아니라 밀도 감각을 주는 수치다.
-            'nn_path_length_mm': res.nn_path_length_mm,
+            **cad_pipeline.sampler_metadata(
+                surface, params, method=method, part_name=args.part, align=align,
+                fillet_skip_mm=args.fillet_skip_mm,
+                surface_spacing_mm=(params.surface_spacing_mm if params.surface_spacing_mm
+                                    else min(res.row_spacing_m, res.col_spacing_m) * 1000.0),
+                overlap=params.overlap_ratio),
         }
         save_viewpoints_hdf5(
             res.positions, res.normals, output_path, metadata, camera_spec,

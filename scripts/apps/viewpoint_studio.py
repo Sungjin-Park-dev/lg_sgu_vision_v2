@@ -82,7 +82,6 @@ from __future__ import annotations
 import argparse
 import sys
 import threading
-import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -104,19 +103,18 @@ from core.viewpoint import (
     DEFAULT_DELAUNAY_MAX_NORMAL_ANGLE_DEG,
     DEFAULT_DELAUNAY_NEIGHBORS,
     ViewpointGenParams,
-    append_viewpoints,
     build_local_delaunay_adjacency,
     components_from_edges,
     expand_edges_by_hops,
-    finalize_viewpoints,
     load_meshes,
     load_source_parts,
     load_viewpoints_hdf5,
     prepare_viewpoints,
     save_viewpoints_hdf5,
-    subset_viewpoints,
 )
-from core.viewpoint import brep, select, visibility
+from core.viewpoint import brep, cad_pipeline, select
+from core.viewpoint import load_as_trimesh
+from ui.viser.app import ViserApp
 from ui.viser.colors import golden_colors
 from ui.viser.panels.defects import DefectsPanel
 from ui.viser.panels.scan_review import ScanPanel
@@ -159,7 +157,7 @@ SAMPLER_BREP = "CAD faces (STEP)"
 # 나란히 읽히지 않는다. '격자' 도 못 쓴다: Surface FPS 샘플러에는 격자가 없다.
 SELECTION_LABELS = {"샘플러 그대로": select.SELECTION_NONE,
                     "최소 집합 (greedy)": select.SELECTION_GREEDY}
-STEP_SUFFIXES = (".stp", ".step")
+STEP_SUFFIXES = cad_pipeline.STEP_SUFFIXES
 # 어셈블리에서 부품을 안 고른 상태. 파일 전체를 하나로 다룬다.
 PART_ALL = "(all)"
 
@@ -326,18 +324,6 @@ def _is_finite_limit(value) -> bool:
 def _limit_or(value, fallback: float) -> float:
     """숫자 칸의 초기값 — 제한이 꺼져 있으면 그럴듯한 기본값을 보여 준다."""
     return float(value) if _is_finite_limit(value) else float(fallback)
-
-
-def load_as_trimesh(path: Path) -> trimesh.Trimesh:
-    loaded = trimesh.load(path, force="mesh")
-    if isinstance(loaded, trimesh.Scene):
-        geometries = list(loaded.geometry.values())
-        if not geometries:
-            raise ValueError(f"No geometry found in {path}")
-        loaded = trimesh.util.concatenate(geometries)
-    if not isinstance(loaded, trimesh.Trimesh):
-        raise TypeError(f"Unsupported mesh type from {path}: {type(loaded)!r}")
-    return loaded
 
 
 def path_tree(path: Path) -> str:
@@ -976,20 +962,20 @@ class Studio:
             full_mesh, target_mesh, input_path = self.mesh_cache[mesh_key]
 
             gkey = surface_key(obj, p)
+            params = ViewpointGenParams(
+                surface_spacing_mm=p["surface_spacing_mm"],
+                row_spacing_mm=p["row_spacing_mm"],
+                col_spacing_mm=p["col_spacing_mm"],
+                working_distance_mm=p["working_distance_mm"],
+                fov_width_mm=p["fov_width_mm"],
+                fov_height_mm=p["fov_height_mm"],
+                filter_bottom=p["filter_bottom"],
+                bottom_angle=p["bottom_angle"],
+                filter_occluded=p["filter_occluded"],
+                max_incidence_deg=p["max_incidence_deg"],
+                depth_of_field_mm=p["dof_mm"],
+            )
             if gkey not in self.surface_cache:
-                params = ViewpointGenParams(
-                    surface_spacing_mm=p["surface_spacing_mm"],
-                    row_spacing_mm=p["row_spacing_mm"],
-                    col_spacing_mm=p["col_spacing_mm"],
-                    working_distance_mm=p["working_distance_mm"],
-                    fov_width_mm=p["fov_width_mm"],
-                    fov_height_mm=p["fov_height_mm"],
-                    filter_bottom=p["filter_bottom"],
-                    bottom_angle=p["bottom_angle"],
-                    filter_occluded=p["filter_occluded"],
-                    max_incidence_deg=p["max_incidence_deg"],
-                    depth_of_field_mm=p["dof_mm"],
-                )
                 if p["sampler"] == SAMPLER_BREP:
                     self.surface_cache[gkey] = self._sample_cad_faces(obj, p, params, full_mesh)
                 else:
@@ -1022,7 +1008,7 @@ class Studio:
                 # 저장본을 불러올 때는 이 키가 없어 셀 레이어가 그냥 비는다 — 커버리지는
                 # h5 에 없는(그때그때 CAD 에서 세는) 것이라 그게 맞다.
                 data["coverage_cells"] = (cov_cells["cell_points"], cov_cells["cell_state"])
-            self.last = {"obj": obj, "surface": surface, "params": p,
+            self.last = {"obj": obj, "surface": surface, "params": p, "gen_params": params,
                          "n": data["n"], "input_path": input_path,
                          "adjacency": None, "surface_key": gkey}
             # 화면에는 결과만 — 어떤 파라미터로 만들었는지는 바로 위 입력칸들이 이미 보여준다.
@@ -1037,23 +1023,9 @@ class Studio:
             candidates = surface.get("candidate_count")
             if candidates and candidates != data["n"]:
                 tag += f" · 후보 {candidates}개에서 선택"
-            cov = surface.get("coverage")
-            if cov:
-                # 분모는 '검사 가능한 면적' 이다 — 아래를 향하거나 이상적 카메라로도
-                # 가려서 안 보이는 곳은 뺐다. 뺀 면적은 **반드시 같이 보여준다**: 조용히
-                # 줄이면 커버리지 100% 가 "다 덮었다" 인지 "볼 수 있는 것만 셌다" 인지
-                # 구분되지 않는다.
-                tag += (f"\n\n커버리지 **{cov['covered_ratio']*100:.1f}%** "
-                        f"({cov['covered_cm2']:.0f}/{cov['target_cm2']:.0f} cm²)")
-                if cov.get("unreachable_cm2", 0.0) >= 0.5:
-                    tag += f" · 접근 불가 {cov['unreachable_cm2']:.0f}cm² 제외"
-                holes = [(i, r) for i, r in cov["faces"].items()
-                         if r["ratio"] < 0.9 and r["target_cm2"] >= 1.0]
-                if holes:
-                    worst = sorted(holes, key=lambda kv: kv[1]["ratio"])[:3]
-                    tag += " · 구멍: " + ", ".join(
-                        f"면{i}({r['ratio']*100:.0f}%, {r['target_cm2']:.0f}cm²)"
-                        for i, r in worst)
+            summary = cad_pipeline.coverage_summary(surface)
+            if summary:
+                tag += "\n\n" + summary
             self.gen_status.content = f"**Done** · {data['n']} vp{tag}"
         except Exception as exc:  # noqa: BLE001
             self.gen_status.content = f"**Error:** {exc}"
@@ -1144,118 +1116,21 @@ class Studio:
 
     def _sample_cad_faces(self, obj: str, p: dict, params: ViewpointGenParams,
                           full_mesh) -> dict:
-        """CAD(B-rep) 면 위 격자 샘플러. 후처리는 FPS 와 **같은 함수**를 지난다.
-
-        격자 간격에는 ``min(FOV_w, FOV_h)`` 를 쓴다 — 면의 (u,v) 축과 카메라의 가로/세로가
-        어떻게 맞물릴지는 면마다 다르고, 작은 쪽을 쓰면 어느 방향이든 겹침이 보장된다
-        (표면 FPS 의 간격 규약과 같다).
-        """
+        """CAD(B-rep) 면 샘플러 — 파이프라인은 core/viewpoint/cad_pipeline.py 가 소유한다
+        (cli.py --sampler cad 와 같은 함수). 여기서는 입력칸 값을 옵션으로 묶을 뿐이다."""
         mesh_path = p["mesh_path"]
         if mesh_path.suffix.lower() not in STEP_SUFFIXES:
             raise ValueError(
                 f"'{SAMPLER_BREP}' 샘플러는 STEP 소스가 필요하다 — Mesh source 에서 "
                 f".stp 파일을 고르세요 (지금: {mesh_path.name})")
-        canonical = Path(config.get_mesh_path(obj, mesh_type="source"))
-        reference = load_as_trimesh(canonical) if canonical.exists() else None
-        positions, normals, meta = brep.sample_step_aligned(
-            mesh_path, reference,
-            fov_w_mm=p["fov_width_mm"], fov_h_mm=p["fov_height_mm"],
-            overlap=p["surface_overlap_pct"] / 100.0,
-            fillet_max_radius_mm=p["fillet_skip_mm"],
+        opts = cad_pipeline.CadSampleOptions(
+            overlap=p["surface_overlap_pct"] / 100.0, fillet_skip_mm=p["fillet_skip_mm"],
             tol_linear=p["tol_linear"], align=p["align"], part_name=p["part_name"],
-            working_distance_mm=p["working_distance_mm"],
-            max_incidence_deg=p["max_incidence_deg"], dof_mm=p["dof_mm"])
-        if len(positions) == 0:
-            raise ValueError("CAD 면에서 점이 하나도 나오지 않았다 — Part 선택과 "
-                             "Faces 필터를 확인하세요")
-        surface = finalize_viewpoints(
-            positions, normals, params, occluder_mesh=full_mesh,
-            # face_id 는 필터를 함께 통과해야 한다 — 커버리지 계산과 h5 추적성이 쓴다.
-            # 프레임 축까지 실어 보낸다 — 판정이 촬영 사각형을 사각형으로 보려면 필요하고,
-            # 필터가 점을 지울 때 함께 지워져야 어긋나지 않는다.
-            extras={"face_id": meta["face_id"],
-                    "effective_fov_mm": meta["effective_fov_mm"],
-                    "frame_u": meta["frame_u"], "frame_v": meta["frame_v"],
-                    "fov_u_mm": meta["fov_u_mm"], "fov_v_mm": meta["fov_v_mm"]})
-        greedy = p["selection_mode"] == select.SELECTION_GREEDY
-        need_cells = len(surface["positions"]) and (p["coverage"] or greedy)
-        cells = None
-        if need_cells:
-            try:
-                cells = brep.surface_cells(
-                    mesh_path, part_name=p["part_name"], tol_linear=p["tol_linear"],
-                    align=p["align"], reference_mesh=reference)
-            except Exception as exc:  # noqa: BLE001
-                print(f"  [warn] surface cells failed: {exc}")
-
-        spec = visibility.SensorSpec.from_params(params)
-        frames = visibility.ViewFrames.from_extras(surface["extras"])
-        bottom_deg = p["bottom_angle"] if p["filter_bottom"] else 0.0
-        rotation = config.TARGET_OBJECT["rotation"]
-
-        def denominator(surf, frm):
-            """검사 대상 셀 = 커버리지의 분모. **후보 풀** 기준으로 잡는다 — 선택 뒤에 다시
-            계산하면 greedy 가 버린 셀이 분모에서도 빠져, 더 작은 과녁을 맞히고 100% 를
-            주장한다(square_structure 에서 520 vs 632cm²)."""
-            return brep.inspection_mask(
-                cells, surf["positions"], surf["normals"],
-                surf["extras"]["effective_fov_mm"], full_mesh, spec,
-                bottom_angle_deg=bottom_deg, rotation=rotation, frames=frm)
-
-        target_mask, unreachable_cm2 = None, 0.0
-        if cells is not None:
-            target_mask, unreachable_cm2 = denominator(surface, frames)
-
-        # 샘플러가 못 덮은 셀을 정면으로 겨냥한 **후보**를 풀에 더한다. 여기서 고르지
-        # 않는다 — 줄이는 것은 Selection 한 곳에서만 한다. '샘플러 그대로' 모드는 이 단계를
-        # 건너뛴다(그 모드의 뜻이 정확히 그것이기 때문이다).
-        if cells is not None and greedy:
-            covered = visibility.covered_by_any(
-                cells.points, cells.normals, surface["positions"], surface["normals"],
-                surface["extras"]["effective_fov_mm"], full_mesh, spec,
-                mask=target_mask, frames=frames)
-            hole = target_mask & ~covered
-            if hole.any():
-                face_fov = {i: tuple(info["effective_fov_mm"])
-                            for i, info in enumerate(meta["infos"])
-                            if "effective_fov_mm" in info}
-                extra_p, extra_n, extra_e = brep.hole_candidates(
-                    cells, hole, face_fov, full_mesh, spec,
-                    default_fov_mm=(p["fov_width_mm"], p["fov_height_mm"]))
-                if len(extra_p):
-                    surface = append_viewpoints(surface, extra_p, extra_n, params,
-                                                extras=extra_e)
-                    surface["hole_candidates"] = int(len(extra_p))
-                    frames = visibility.ViewFrames.from_extras(surface["extras"])
-                    # 분모를 다시 잡는다 — 구멍 후보가 닿는 셀은 '접근 불가' 가 아니다.
-                    target_mask, unreachable_cm2 = denominator(surface, frames)
-
-        # 후보 수는 **선택 직전** 값이다 — 격자 + 구멍 후보까지가 고를 수 있는 전부다.
-        surface["candidate_count"] = int(len(surface["positions"]))
-
-        # 선택은 **adjacency 앞**이다 — 그래프는 최종 집합 위에서 만들어야 한다.
-        if cells is not None and greedy:
-            chosen = select.select(
-                p["selection_mode"], cells, surface["positions"], surface["normals"],
-                surface["extras"]["effective_fov_mm"], full_mesh, spec,
-                mask=target_mask, target_ratio=p["selection_target"], frames=frames)
-            if chosen is not None and len(chosen):
-                frames = frames[chosen] if frames is not None else None
-                surface = subset_viewpoints(surface, chosen)
-                surface["selection_mode"] = p["selection_mode"]
-
-        if p["coverage"] and cells is not None and len(surface["positions"]):
-            surface["coverage"] = brep.coverage_report(
-                mesh_path, surface["positions"], surface["normals"],
-                surface["extras"]["effective_fov_mm"],
-                working_distance_mm=p["working_distance_mm"], occluder_mesh=full_mesh,
-                max_incidence_deg=p["max_incidence_deg"], dof_mm=p["dof_mm"],
-                bottom_angle_deg=p["bottom_angle"] if p["filter_bottom"] else 0.0,
-                rotation=config.TARGET_OBJECT["rotation"],
-                part_name=p["part_name"], tol_linear=p["tol_linear"],
-                align=p["align"], reference_mesh=reference, cells=cells, frames=frames,
-                mask=target_mask, unreachable_cm2=unreachable_cm2)
-        return surface
+            selection_mode=p["selection_mode"], selection_target=p["selection_target"],
+            coverage=p["coverage"])
+        return cad_pipeline.sample_cad_faces(
+            mesh_path, params, full_mesh, opts,
+            reference_mesh=cad_pipeline.reference_mesh_for(obj))
 
     def _on_save(self) -> None:
         if self.last is None:
@@ -1289,41 +1164,18 @@ class Studio:
             "fov_height_mm": p["fov_height_mm"],
             "working_distance_mm": p["working_distance_mm"],
         }
+        # 샘플러·선택·검사 한계 키는 cli.py 와 같은 함수가 만든다 — 두 생산자의 h5 가 같은 말을 한다.
         metadata = {
             "timestamp": datetime.now().isoformat(),
             "input_mesh": str(L["input_path"]),
-            # 어느 샘플러가 만든 점인지 — 개수만으로는 구분이 안 된다.
-            "method": "brep_grid" if p["sampler"] == SAMPLER_BREP else "surface",
-            "sampling_mode": "brep_grid" if p["sampler"] == SAMPLER_BREP else "surface",
-            # 어셈블리에서 어느 부품을 봤는지 — 개수가 달라지는 이유가 된다.
-            "part_name": p["part_name"] or "",
-            "align_mode": p["align"],
-            # 선택 단계 — 같은 설정인데 개수가 다른 이유가 된다. **요청값이 아니라 실제로
-            # 적용된 값**을 남긴다(FPS 경로는 셀이 없어 선택을 돌리지 않는다).
-            "selection_mode": surface.get("selection_mode", select.SELECTION_NONE),
-            "candidate_count": int(surface.get("candidate_count", L["n"])),
-            # 유효 FOV 를 좁힌 검사 품질 한계 — 개수가 달라지는 이유가 된다
-            # (inf = 그 한계를 안 걸었다는 뜻. h5 attr 로 inf 가 그대로 왕복한다).
-            "max_incidence_deg": p["max_incidence_deg"],
-            "depth_of_field_mm": p["dof_mm"],
-            "fillet_skip_mm": p["fillet_skip_mm"] if p["sampler"] == SAMPLER_BREP else 0.0,
-            "surface_spacing_mm": p["surface_spacing_mm"],
-            "row_spacing_mm": surface["row_spacing_m"] * 1000.0,
-            "col_spacing_mm": surface["col_spacing_m"] * 1000.0,
-            # 0~1 비율로 — config·ViewpointGenParams·cli.py 가 쓰는 단위와 같게 둔다
-            # (%는 GUI 표기일 뿐이다).
-            "overlap_ratio": p["surface_overlap_pct"] / 100.0,
-            # 방문 순서가 없으므로 '경로 길이' 도 없다. greedy NN 베이스라인만 남긴다.
-            "nn_path_length_mm": surface["original_path_length_mm"],
-            # delaunay k/distance_factor/max_normal_angle 은 여기 중복하지 않는다 —
-            # save_viewpoints_hdf5 가 adjacency 그룹 attrs 로 이미 기록한다(cli.py 와 동형).
+            **cad_pipeline.sampler_metadata(
+                surface, L["gen_params"],
+                method=(cad_pipeline.METHOD_BREP if p["sampler"] == SAMPLER_BREP
+                        else cad_pipeline.METHOD_SURFACE),
+                part_name=p["part_name"], align=p["align"], fillet_skip_mm=p["fillet_skip_mm"],
+                surface_spacing_mm=p["surface_spacing_mm"],
+                overlap=p["surface_overlap_pct"] / 100.0),
         }
-        coverage = surface.get("coverage")
-        if coverage:
-            metadata["coverage_ratio"] = float(coverage["covered_ratio"])
-            # ratio 만 남기면 분모가 무엇이었는지 알 수 없다 — 같이 적는다.
-            metadata["coverage_target_cm2"] = float(coverage["target_cm2"])
-            metadata["coverage_unreachable_cm2"] = float(coverage.get("unreachable_cm2", 0.0))
         try:
             save_viewpoints_hdf5(
                 surface["positions"], surface["normals"], out, metadata, camera_spec,
@@ -1554,14 +1406,8 @@ def main() -> int:
         raise SystemExit(f"No objects with mesh/source.obj under {data_root}")
     initial = args.object if args.object in objects else objects[0]
 
-    server = viser.ViserServer(host=args.host, port=args.port)
-    server.gui.configure_theme(
-        control_layout="collapsible", control_width="large", dark_mode=True)
-    server.scene.set_up_direction("+z")
-    server.scene.add_grid("/grid", width=1.0, height=1.0, plane="xy",
-                          cell_size=0.05, section_size=0.25)
-
-    studio = Studio(server, objects, data_root, initial)
+    app = ViserApp(args.host, args.port, control_width="large", grid=(1.0, 1.0, 0.05, 0.25))
+    studio = Studio(app.server, objects, data_root, initial)
     if args.viewpoints is not None:
         if args.viewpoints.exists():
             studio.load_h5_path(args.viewpoints)
@@ -1572,14 +1418,8 @@ def main() -> int:
     print(f"Open: http://localhost:{args.port}")
     print("Press Ctrl+C to stop.")
 
-    # 예전에는 playback 슬라이더를 굴리려고 여기서 tick 을 돌렸다. 방문 순서가
-    # 사라지면서 재생할 것이 없어졌고, 모든 갱신은 GUI 콜백에서 일어난다.
-    try:
-        while True:
-            time.sleep(0.5)
-    except KeyboardInterrupt:
-        server.stop()
-        return 0
+    # 재생할 것이 없어 tick 은 없다 — 모든 갱신은 GUI 콜백에서 일어난다.
+    return app.run()
 
 
 if __name__ == "__main__":

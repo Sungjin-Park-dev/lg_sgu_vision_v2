@@ -10,6 +10,7 @@ from .adjacency import (
 from .mesh import (
     ALIGN_MODES,
     DEFAULT_STEP_TOL_LINEAR,
+    load_as_trimesh,
     load_meshes,
     load_source_geometry,
     load_source_parts,
@@ -26,12 +27,13 @@ from .models import (
 from .pipeline import (
     append_viewpoints,
     finalize_viewpoints,
+    finish_viewpoints,
     generate_viewpoints_core,
     prepare_viewpoints,
     spacings_m,
     subset_viewpoints,
 )
-from . import select, visibility
+from . import cad_pipeline, select, visibility
 from .storage import (
     load_viewpoints_hdf5,
     save_viewpoints_hdf5,
@@ -49,13 +51,16 @@ __all__ = [
     "ViewpointGenParams",
     "ViewpointResult",
     "build_local_delaunay_adjacency",
+    "cad_pipeline",
     "canonical_edge_set",
     "components_from_edges",
     "cut_vertices",
     "expand_edges_by_hops",
     "append_viewpoints",
     "finalize_viewpoints",
+    "finish_viewpoints",
     "generate_viewpoints_core",
+    "load_as_trimesh",
     "load_meshes",
     "load_source_geometry",
     "load_source_parts",

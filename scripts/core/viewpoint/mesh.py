@@ -27,6 +27,19 @@ ALIGN_MODES = (ALIGN_AUTO, ALIGN_Z_UP, ALIGN_Y_UP, ALIGN_NONE)
 ALIGN_AMBIGUOUS_MARGIN = 0.02
 
 
+def load_as_trimesh(path) -> trimesh.Trimesh:
+    """파일 하나 → Trimesh 하나. Scene 이면 geometry 를 전부 이어 붙인다(재질 구분 없음)."""
+    loaded = trimesh.load(path, force="mesh")
+    if isinstance(loaded, trimesh.Scene):
+        geometries = list(loaded.geometry.values())
+        if not geometries:
+            raise ValueError(f"No geometry found in {path}")
+        loaded = trimesh.util.concatenate(geometries)
+    if not isinstance(loaded, trimesh.Trimesh):
+        raise TypeError(f"Unsupported mesh type from {path}: {type(loaded)!r}")
+    return loaded
+
+
 def load_source_parts(mesh_path, tol_linear: Optional[float] = None,
                       tol_angular: Optional[float] = None) -> dict:
     """메시 파일 → {이름: geometry}. STEP 은 솔리드 이름, OBJ 는 재질 이름이 키가 된다.

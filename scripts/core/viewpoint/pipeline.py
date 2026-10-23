@@ -175,6 +175,15 @@ def generate_viewpoints_core(target_mesh, params: ViewpointGenParams,
     저장해두면 어느 쪽이 진짜 순서인지 두 답이 생긴다.
     """
     surface = prepare_viewpoints(target_mesh, params, occluder_mesh=occluder_mesh)
+    return finish_viewpoints(surface, params)
+
+
+def finish_viewpoints(surface: dict, params: ViewpointGenParams) -> ViewpointResult:
+    """surface dict(어느 샘플러가 만들었든) → Delaunay 인접 그래프 → ViewpointResult.
+
+    표면 FPS(``prepare_viewpoints``)와 CAD 면 샘플러(``cad_pipeline.sample_cad_faces``)가
+    같은 마무리를 지난다 — 그래프는 최종 점 집합 위에서만 만든다.
+    """
     adjacency = None
     if params.build_delaunay:
         print("Building local tangent Delaunay adjacency...")
