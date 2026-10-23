@@ -464,7 +464,7 @@ class TiltPanel:
             f"--num-seeds {max(1, int(self.w._get_field('tilt_num_seeds', int)))} "
             f"--batch-size {max(1, int(self.w._get_field('tilt_batch_size', int)))}"
             f"{'' if clamp else ' --no-clamp'}{anchor} "
-            f"{self.w._timing_cli_args()} "
+            f"{self.w.speed.cli_args()} "
             f"--output {str(out_csv)!r}"
         )
 
@@ -492,8 +492,8 @@ class TiltPanel:
             if rc == 0 and generated_csv_path:
                 csv = generated_csv_path[0]
                 if self.w._preview.load(csv):
-                    self.w._update_slider_bounds()
-                    self.w._refresh_status()
+                    self.w.preview.update_slider_bounds()
+                    self.w.preview.refresh_status()
                     self.w._append_log(f"[preview] auto-loaded tilt CSV: {csv}")
 
         self.w._gen_runner.start(["bash", "-c", shell], cwd=PROJECT_ROOT,

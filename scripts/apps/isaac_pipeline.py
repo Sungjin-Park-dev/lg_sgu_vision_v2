@@ -50,7 +50,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core.isaac import scene as urctl  # noqa: E402
 from common import config as _cfg_module  # noqa: E402
 from common import scene_config  # noqa: E402
-from common import speed_model as _speed  # noqa: E402
 from common.data_paths import discover_objects  # noqa: E402
 from common.trajectory_csv import load_trajectory_csv  # noqa: E402
 from core.glns.commands import shell_chain, solve_command, verify_command  # noqa: E402  (numpy·cuRobo 없음)
@@ -67,7 +66,9 @@ from ui.isaac.panels.camera import CameraPanel  # noqa: E402
 from ui.isaac.panels.ik import IkPanel  # noqa: E402
 from ui.isaac.panels.move import MovePanel  # noqa: E402
 from ui.isaac.panels.object import ObjectPanel  # noqa: E402
+from ui.isaac.panels.preview import PreviewPanel  # noqa: E402
 from ui.isaac.panels.scan import ScanPanel  # noqa: E402
+from ui.isaac.panels.speed import SpeedPanel  # noqa: E402
 from ui.isaac.panels.tilt import TiltPanel  # noqa: E402
 
 # 관절 이름·IK 상수·quaternion 유틸은 common 이 소유한다(numpy 만 — Isaac 번들 파이썬에서
@@ -129,6 +130,7 @@ class PipelineWindow:
 
         self._gen_runner = SubprocessRunner()
         self.ik = IkPanel(self)                # Solve IK — 자기 러너를 든다
+        self.speed = SpeedPanel(self)          # Motion Speed — 생성기 셋이 cli_args() 를 붙인다
         self._pub_runner = SubprocessRunner()
         self._ctrl_runner = SubprocessRunner()   # Cancel 버튼의 goal 취소 (ros2 service call)
         # Viewpoint Studio(브라우저 앱)는 이 앱과 독립적인 별개 프로그램이다 — 스테이지도
@@ -175,10 +177,7 @@ class PipelineWindow:
         self._btn_cancel_pub = None
         # 장시간 작업이 도는 동안 유일하게 살아 있는 위젯(그 작업의 Cancel). None = 유휴.
         self._busy_cancel = None
-        self._slider_model: Optional["ui.SimpleFloatModel"] = None
-        self._slider: Optional["ui.FloatSlider"] = None
-        self._updating_slider = False
-        self._status_label: Optional["ui.Label"] = None
+        self.preview = PreviewPanel(self)      # 고스트 재생 바 — 엔진은 self._preview
         self._mode_combo = None
         self._mode_label: Optional["ui.Label"] = None
         self._publish_hint_label: Optional["ui.Label"] = None
@@ -245,9 +244,9 @@ class PipelineWindow:
                     self.ik.build()
                     # 생성기 셋(스캔/tilt/Plan to Start·HOME)이 공유하는 값이라 어느 한
                     # 생성기 밑에 넣을 수 없다. 무엇을 굽는지 정하는 값이므로 Generate 위다.
-                    self._build_panel_speed()
+                    self.speed.build()
                     self._build_panel_generate()
-                    self._build_panel_preview()
+                    self.preview.build()
                     self._build_panel_publish()
                     # 워크플로(물체→생성→프리뷰→실행) 뒤, 로그 바로 위. 셀을 실측에 맞출 때만
                     # 쓰는 도구라 기본 접힘으로 눈에 안 띄게 둔다.
@@ -791,152 +790,6 @@ class PipelineWindow:
                         "Cancel", clicked_fn=self._on_cancel_generate))
                 self.tilt.build()
 
-    def _build_panel_speed(self):
-        """실행 속도 — 배율 둘(스캔·이동), 각각 슬라이더 하나와 숫자 둘.
-
-        구간의 종류마다 다른 쌍이 시간을 정한다. 보간 구간(viewpoint 사이, tilt)은 EE 선·각속도,
-        플래닝 구간(transit, Plan to Start/HOME)은 관절 속도·가속도 배율 — MoveIt 과 같은
-        joint_limits.yaml 에 같은 뜻의 scaling factor 를 곱한다(RViz 의 Velocity/Acceleration
-        Scaling 과 같은 수). 생성기 셋(Generate Scan Motion / Generate Tilt Motion / Plan to
-        Start·HOME)이 모두 같은 값을 쓴다. 궤적 CSV 의 time 열은 생성 시점에 구워지므로
-        **다시 생성해야** 로봇 속도가 바뀐다 — 그래서 Generate 패널 위다.
-        """
-        ui = self._ui
-        frame = ui.CollapsableFrame("Motion Speed", height=0, collapsed=True)
-        self._inspection_frames.append(frame)
-        vs0, as0 = _speed.transit_base()
-        self._speed_sliders = {}
-        with frame:
-            with ui.VStack(spacing=4):
-                ui.Label(
-                    "Two speed factors, baked into the CSV at generate time. Scan factor: "
-                    "interpolated segments (between viewpoints, tilt) follow EE linear/angular "
-                    "speed. Transit factor: motion-planned segments follow joint velocity/"
-                    "acceleration scaling - the same joint_limits.yaml and the same 0-1 scaling "
-                    "numbers as MoveIt/RViz. Speed x f, acceleration x f^2; drag a slider or "
-                    "type any number and its group follows.",
-                    height=96, word_wrap=True)
-                # (그룹, 슬라이더 라벨, 범위, [(필드 키, 라벨, 기본값)])
-                groups = (
-                    ("scan", "scan factor (interpolated)",
-                     (_speed.SCAN_FACTOR_MIN, _speed.SCAN_FACTOR_MAX),
-                     (("scan_ee", "EE speed [mm/s]", _speed.SCAN_BASE["ee_mm_s"]),
-                      ("scan_ang", "EE angular [deg/s]", _speed.SCAN_BASE["ee_angular_deg_s"]))),
-                    ("transit", "transit factor (planned)",
-                     (_speed.TRANSIT_FACTOR_MIN, _speed.transit_factor_max()),
-                     (("transit_vs", "joint velocity scaling", vs0),
-                      ("transit_as", "joint acceleration scaling", as0))),
-                )
-                for group, label, (lo, hi), fields in groups:
-                    with ui.HStack(height=22, spacing=6):
-                        ui.Label(label, width=200)
-                        model = ui.SimpleFloatModel(1.0)
-                        self._speed_sliders[group] = model
-                        self._lock(ui.FloatSlider(model, min=lo, max=hi))
-                        self._fields[f"{group}_factor"] = self._num_field(1.0, width=70)
-                    with ui.HStack(height=22, spacing=6):
-                        ui.Spacer(width=24)
-                        for key, flabel, base in fields:
-                            ui.Label(flabel, width=160)
-                            # _num_field 는 _lock 까지 한다 — 생성이 도는 중에 값을 고치면
-                            # 화면의 숫자와 실제로 구워지는 값이 달라진다(명령줄은 이미 떠났다).
-                            self._fields[key] = self._num_field(float(base), width=80)
-                ui.Label(
-                    f"scan factor {_speed.SCAN_FACTOR_MIN:g} - {_speed.SCAN_FACTOR_MAX:g}; "
-                    f"transit factor {_speed.TRANSIT_FACTOR_MIN:g} - "
-                    f"{_speed.transit_factor_max():g} (both scalings stay <= 1.0 = robot limit). "
-                    "Start/stop, corners and scan/transit seams ramp within the acceleration limit.",
-                    height=44, word_wrap=True, style=self._DIM_WIDGET_STYLE)
-                # 결합: 그룹 안에서 어느 쪽이 바뀌든 그 그룹의 배율 f 를 정하고 나머지에 쓴다.
-                # 재진입 가드로 순환을 막고, 방금 편집 중인 칸은 되쓰지 않는다 — 타자 도중 값을
-                # 덮어쓰면 입력이 깨진다.
-                self._speed_syncing = False
-                for group, _label, _range, fields in groups:
-                    self._speed_sliders[group].add_value_changed_fn(
-                        lambda _m, g=group: self._on_speed_changed(g, "slider"))
-                    for key in (f"{group}_factor", *(k for k, _l, _b in fields)):
-                        self._fields[key].add_value_changed_fn(
-                            lambda _m, g=group, k=key: self._on_speed_changed(g, k))
-
-    # 그룹별 (필드 키 → speed_model 의 값 이름). 배율 ↔ 숫자 환산은 전부 speed_model 이 한다.
-    _SPEED_FIELDS = {
-        "scan": {"scan_ee": "ee_mm_s", "scan_ang": "ee_angular_deg_s"},
-        "transit": {"transit_vs": "velocity_scaling", "transit_as": "acceleration_scaling"},
-    }
-
-    def _speed_factor_from(self, group: str, source: str) -> float:
-        """편집된 곳 하나에서 그 그룹의 배율 f 를 역산한다."""
-        if source == "slider":
-            return float(self._speed_sliders[group].get_value_as_float())
-        if source == f"{group}_factor":
-            return float(self._get_field(source, float))
-        name = self._SPEED_FIELDS[group][source]
-        value = float(self._get_field(source, float))
-        return (_speed.scan_factor_from(name, value) if group == "scan"
-                else _speed.transit_factor_from(name, value))
-
-    def _on_speed_changed(self, group: str, source: str):
-        if self._speed_syncing:
-            return
-        self._speed_syncing = True
-        try:
-            f = self._speed_factor_from(group, source)
-            values = _speed.scan_values(f) if group == "scan" else _speed.transit_values(f)
-            targets = {f"{group}_factor": f}
-            targets.update({key: values[name] for key, name in self._SPEED_FIELDS[group].items()})
-            # 슬라이더는 자기 범위로 스스로 잘린다. 숫자 칸은 타자 중이라 잘라 되쓰지 않고
-            # 표시만 따라간다 — 실제 쓰는 값은 _timing_cli_args 가 범위로 자른다.
-            if source != "slider":
-                clamp = _speed.clamp_scan if group == "scan" else _speed.clamp_transit
-                self._speed_sliders[group].set_value(clamp(f))
-            for key, value in targets.items():
-                if key != source:
-                    self._fields[key].set_value(float(value))
-        finally:
-            self._speed_syncing = False
-
-    def _timing_cli_args(self) -> str:
-        """두 배율 → CLI 플래그 문자열. 생성기 셋이 같은 문자열을 붙인다.
-
-        넷(EE 선·각속도, 관절 속도·가속도 배율)을 배율에서 만들어 넘긴다. 최소 구간시간은
-        넘기지 않는다 — settings.py 기본값이 쓰인다.
-        """
-        return _speed.cli_args(float(self._get_field("scan_factor", float)),
-                               float(self._get_field("transit_factor", float)))
-
-    def _build_panel_preview(self):
-        ui = self._ui
-        frame = ui.CollapsableFrame("Preview in Simulation", height=0)
-        self._inspection_frames.append(frame)
-        with frame:
-            with ui.VStack(spacing=4):
-                # ui.Label("Ghost playback inside Isaac — visual only, never touches the real "
-                #          "robot or ROS. Available in both sim and real mode.",
-                #          height=28, word_wrap=True)
-                with ui.HStack(height=22, spacing=6):
-                    ui.Label("CSV path", width=80)
-                    self._lock(ui.StringField(model=self._csv_path_model))
-                    self._lock(ui.Button("Browse...", width=80, clicked_fn=self._on_browse_csv))
-                with ui.HStack(height=28, spacing=6):
-                    self._lock(ui.Button("Load & Preview", clicked_fn=self._on_load_preview))
-                    self._lock(ui.Button("Play", clicked_fn=self._on_play))
-                    self._lock(ui.Button("Pause", clicked_fn=self._on_pause))
-                    self._lock(ui.Button("Stop", clicked_fn=self._on_stop))
-                with ui.HStack(height=28, spacing=6):
-                    self._lock_view_only(ui.Button(
-                        "Show Collision Spheres", clicked_fn=self.camera.on_show_collision_spheres))
-                    self._lock_view_only(ui.Button(
-                        "Clear Collision Spheres", clicked_fn=self.camera.on_clear_collision_spheres))
-                # 고스트(InspectionCameraPreview) 시각화. 스펙 값 자체는 위
-                # "Load Object & Viewpoints" 에서 두 카메라가 공유한다.
-                self.camera.build_view_ui("preview")
-                with ui.HStack(height=22, spacing=6):
-                    ui.Label("t", width=20)
-                    self._slider_model = ui.SimpleFloatModel(0.0)
-                    self._slider = self._lock(ui.FloatSlider(self._slider_model, min=0.0, max=1.0))
-                    self._slider.model.add_value_changed_fn(self._on_slider)
-                self._status_label = ui.Label("t=0.00s / 0.00s  (nothing loaded)")
-
     def _build_panel_publish(self):
         ui = self._ui
         frame = ui.CollapsableFrame("Execute Trajectory", height=0)
@@ -948,7 +801,7 @@ class PipelineWindow:
                 with ui.HStack(height=22, spacing=6):
                     ui.Label("CSV path", width=80)
                     self._lock(ui.StringField(model=self._csv_path_model))
-                    self._lock(ui.Button("Browse...", width=80, clicked_fn=self._on_browse_csv))
+                    self._lock(ui.Button("Browse...", width=80, clicked_fn=self.preview.on_browse_csv))
                 # 실 카메라(InspectionCamera, ROS render product) 시각화. 스펙은 공유.
                 self.camera.build_view_ui("execute")
                 self.move.build()
@@ -1096,7 +949,7 @@ class PipelineWindow:
         # 속도는 solve 가 아니라 verify 가 CSV 에 굽는다 — 여기에만 붙인다.
         verify = verify_command(
             result_h5=det_h5, output_dir=det_h5.parent, spacing=spacing, tag=stamp,
-            timing_args=self._timing_cli_args().split(), uv=self._uv)
+            timing_args=self.speed.cli_args().split(), uv=self._uv)
         cmd = ["bash", "-c", shell_chain(solve, verify)]
 
         self._set_busy(self._btn_cancel_gen)
@@ -1127,8 +980,8 @@ class PipelineWindow:
             if rc == 0 and generated_csv_path:
                 csv = generated_csv_path[0]
                 if self._preview.load(csv):
-                    self._update_slider_bounds()
-                    self._refresh_status()
+                    self.preview.update_slider_bounds()
+                    self.preview.refresh_status()
                     self._append_log(f"[preview] auto-loaded generated CSV: {csv}")
 
         self._gen_runner.start(cmd, cwd=PROJECT_ROOT, on_line=on_line, on_exit=on_exit)
@@ -1199,12 +1052,6 @@ class PipelineWindow:
         candidates += [PROJECT_ROOT / "data", PROJECT_ROOT]
         return str(next((p for p in candidates if p.is_dir()), PROJECT_ROOT))
 
-    def _on_browse_csv(self):
-        """Open Omni file picker pre-rooted at data/{object}/trajectory/."""
-        start_dir = self._start_dir_for(self._csv_path_model, "trajectory")
-        self._open_file_picker("Select trajectory CSV", self._csv_path_model,
-                               "CSV (*.csv)", ".csv", start_dir)
-
     def _on_browse_ik_h5(self):
         """Generate 가 쓸 IK 해 파일을 고른다 (data/{object}/ik/{N}/)."""
         start_dir = self._start_dir_for(self._ik_h5_model, "ik")
@@ -1234,92 +1081,6 @@ class PipelineWindow:
         self._ik_h5_model.set_value(str(files[0]))
         self._append_log(f"[ik] latest: {files[0]}")
 
-    def _on_load_preview(self):
-        csv = self._csv_path_model.get_value_as_string().strip()
-        if not csv:
-            self._append_log("[preview] CSV path is empty")
-            return
-        if not Path(csv).exists():
-            self._append_log(f"[preview] CSV not found: {csv}")
-            return
-        if self._preview.load(csv):
-            self._update_slider_bounds()
-            self._refresh_status()
-
-    def _on_play(self):
-        if not self._preview.loaded:
-            self._append_log("[preview] load a CSV first")
-            return
-        self._preview.play()
-
-    def _on_pause(self):
-        self._preview.pause()
-
-    def _on_stop(self):
-        self._preview.stop()
-        self._set_slider_value(0.0)
-        self._refresh_status()
-
-    def _on_slider(self, model):
-        if self._updating_slider:
-            return
-        if not self._preview.loaded:
-            return
-        self._preview.seek(model.get_value_as_float())
-        self._refresh_status()
-
-    def _update_slider_bounds(self):
-        if self._slider_model is None:
-            return
-        duration = max(float(self._preview.state.duration), 1e-6)
-        if self._slider is not None:
-            self._slider.min = 0.0
-            self._slider.max = duration
-        self._set_slider_value(0.0)
-
-    def _set_slider_value(self, value: float):
-        if self._slider_model is None:
-            return
-        self._updating_slider = True
-        try:
-            self._slider_model.set_value(float(value))
-        finally:
-            self._updating_slider = False
-
-    def _refresh_status(self):
-        """재생 위치 + **지금 고스트가 들고 있는 파일 이름**.
-
-        파일명을 적는 이유: 이 바는 위 "CSV path" 칸을 재생하는 게 보통이지만, Plan to
-        Start / Plan to HOME 을 누르면 그 칸을 그대로 둔 채(Execute Scan 이 계속 스캔을
-        가리켜야 한다) 이동 계획이 올라온다. 그 어긋남을 숨기지 않고 여기에 적는다 —
-        Load & Preview 로 스캔을 다시 올리면 이름도 따라 바뀌므로 항상 사실이다.
-        """
-        if self._status_label is None:
-            return
-        s = self._preview.state
-        if not self._preview.loaded:
-            self._status_label.text = "t=0.00s / 0.00s  (nothing loaded)"
-            return
-        # Find the nearest waypoint index for display.
-        i = int(np.searchsorted(s.times - s.times[0], s.t))
-        i = max(0, min(i, len(s.times) - 1))
-        name = Path(s.source).name if s.source else "?"
-        self._status_label.text = (
-            f"t={s.t:.2f}s / {s.duration:.2f}s  (wp {i}/{len(s.times)-1})"
-            f"  playing: {name}"
-        )
-
-    def step_preview(self, dt: float):
-        """Called from the simulation loop each frame."""
-        if self._preview.state.playing:
-            self._preview.step(dt)
-            if self._slider_model is not None:
-                self._set_slider_value(self._preview.state.t)
-            self._refresh_status()
-
-    # ------------------------------------------------------------------
-    # Execute panel callbacks
-    # ------------------------------------------------------------------
     def _on_execute(self):
         # Execute drives the CURRENT robot: SIM applies in-process articulation
         # targets without ROS; REAL sends FollowJointTrajectory through ROS2.
@@ -1450,7 +1211,7 @@ class PipelineWindow:
                 self.tilt.refresh_row_label()
             except Exception:  # noqa: BLE001 — UI 갱신이 루프를 죽이면 안 된다
                 pass
-        self.step_preview(dt)
+        self.preview.step(dt)
 
 
 # =============================================================================

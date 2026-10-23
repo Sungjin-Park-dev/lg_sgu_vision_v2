@@ -390,8 +390,8 @@ class MovePanel:
             # (스캔 궤적을 올리는 _on_generate 는 그대로 둔다. 수십 초~몇 분짜리라
             #  자동 재생이 거슬린다.)
             if self.w._preview.load(str(out_csv)):
-                self.w._update_slider_bounds()
-                self.w._refresh_status()
+                self.w.preview.update_slider_bounds()
+                self.w.preview.refresh_status()
                 self.w._preview.play()
             self.w._append_log(
                 f"[{tag}] {labels['plan']}: {len(solutions)} wp, {duration:.2f} s "
@@ -415,7 +415,7 @@ class MovePanel:
             f"--object-quat {' '.join(f'{v:.6f}' for v in quat_wxyz)} "
             f"--from-joints={','.join(f'{v:.6f}' for v in current_q)!r} "
             f"--to-joints={','.join(f'{v:.6f}' for v in target_q)!r} "
-            f"{self.w._timing_cli_args()} "
+            f"{self.w.speed.cli_args()} "
             f"--output {str(out_csv)!r}"
         )
         self.w._append_log(
