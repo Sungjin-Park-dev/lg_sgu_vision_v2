@@ -423,9 +423,9 @@ class TiltPanel:
         if not obj:
             self.w._append_log("[tilt] no object is loaded - pick one and Load Object.")
             return
-        _h5obj, n_vp = self.w._parse_h5_meta(self.w._h5_path_model.get_value_as_string().strip())
+        _h5obj, n_vp = self.w.object.parse_h5_meta(self.w._h5_path_model.get_value_as_string().strip())
 
-        pose = self.w._read_object_world_pose()
+        pose = self.w.object.read_world_pose()
         if pose is None:
             self.w._append_log(
                 "[tilt] no target object on stage - pick one in the Object dropdown "

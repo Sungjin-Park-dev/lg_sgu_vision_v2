@@ -60,9 +60,6 @@ from core.glns.commands import (  # noqa: E402  (numpy·cuRobo 없음 — Isaac 
 )
 from ui.runner import SubprocessRunner  # noqa: E402
 from ui.isaac.constants import (  # noqa: E402
-    ARUCO_MARKER_DEFAULT_SIZE_M,
-    ARUCO_MARKER_PRIM,
-    ARUCO_MARKER_THICKNESS_M,
     CSV_PATH_RE,
     GHOST_ROOT_PATH,
     GHOST_USD_NAME,
@@ -71,24 +68,17 @@ from ui.isaac.constants import (  # noqa: E402
     MOVE_PLAN_OBJ_POS_TOL_M,
     MOVE_PLAN_OBJ_QUAT_TOL,
     MOVE_PLAN_STALE_TOL_RAD,
-    POSE_FRAMES,
-    TARGET_OBJECT_PRIM,
-    VIEWPOINTS_POINTS_PRIM,
     VIEWPOINTS_ROOT_PRIM,
-    VIEWPOINT_HIGHLIGHT_SCALE,
-    VIEWPOINT_POINT_WIDTH_M,
     _SCENE_PRIM_NAME_RE,
 )
 from ui.isaac.panels.camera import CameraPanel  # noqa: E402
+from ui.isaac.panels.object import ObjectPanel  # noqa: E402
 from ui.isaac.panels.scan import ScanPanel  # noqa: E402
 from ui.isaac.panels.tilt import TiltPanel  # noqa: E402
 
 # 관절 이름·IK 상수·quaternion 유틸은 common 이 소유한다(numpy 만 — Isaac 번들 파이썬에서
 # cuRobo 없이 import 된다). 예전에는 "settings.py 와 맞춰야 함" 복사본이 여기 있었다.
-from common.math_utils import compose_pose, quat_to_rotvec, rotvec_to_quat  # noqa: E402
-from common.robot import (  # noqa: E402
-    CANDIDATE_DEDUP_RAD, IK_RANDOM_SEED, JOINT_NAMES, swap_ur_base_frame,
-)
+from common.robot import CANDIDATE_DEDUP_RAD, IK_RANDOM_SEED, JOINT_NAMES  # noqa: E402
 
 # Motion Speed 의 결합 모델은 common/speed_model.py 에 있다(앱과 settings.py 기본값이 공유).
 # 배율 둘: 스캔 배율 → EE 선·각속도(보간 구간), 이동 배율 → 관절 속도·가속도 배율(플래닝
@@ -230,10 +220,7 @@ class PipelineWindow:
             self._objects.insert(0, default_object)
         if not self._objects:
             self._objects = [default_object or "sample"]
-        self._object_combo = None
-        self._pose_frame_combo = None
-        self._pose_frame_index = 0
-        self._marker_pose_initialized = False
+        self.object = ObjectPanel(self)       # 물체 로드·pose·ArUco·viewpoint 표시 (콤보 후보는 위 _objects)
         # Scan Object 패널 — 자기 러너·단계·세션을 들고 pump() 로 촬영을 민다.
         self.scan = ScanPanel(self)
         self._build()
@@ -267,7 +254,7 @@ class PipelineWindow:
                     # 물체를 올리기 **전에** 오는 것: 이 앱의 입력인 viewpoint h5 를 만드는
                     # 도구다. 여기서 만들고 저장한 파일을 바로 아래 패널이 골라 쓴다.
                     self._build_panel_viewpoint_studio()
-                    self._build_panel_object()
+                    self.object.build()
                     # 도면 없는 물체의 입력(메시)을 만드는 곁가지 — 물체가 스테이지에 있어야 하고,
                     # 평소 흐름(IK→생성)을 밀어내지 않도록 기본 접힘이다.
                     self.scan.build()
@@ -823,128 +810,6 @@ class PipelineWindow:
         self._append_log("[studio] stopping...")
         self._sync_studio_status()
 
-    def _build_panel_object(self):
-        """검사 대상 정의 — 물체, 그 물체의 viewpoint h5, 그리고 카메라 스펙.
-
-        셋은 같은 것에 대한 설명이다: viewpoint h5 는 data/{object}/viewpoint/ 아래 살고,
-        Show Viewpoints 는 그 물체 위에 점을 그리며(물체가 먼저 로드돼 있어야 한다),
-        카메라 스펙은 그 h5 가 어떤 카메라로 계획됐는지를 말한다. 예전에는 h5 가 Generate 에,
-        카메라 스펙이 Preview/Execute 에 흩어져 있어 이 선후관계가 UI 에 안 드러났다.
-        """
-        ui = self._ui
-        frame = ui.CollapsableFrame("Load Object & Viewpoints", height=0)
-        self._inspection_frames.append(frame)
-        with frame:
-            with ui.VStack(spacing=4):
-                with ui.HStack(height=22, spacing=6):
-                    ui.Label("Object", width=80)
-                    default_idx = self._objects.index(self._default_object) \
-                        if self._default_object in self._objects else 0
-                    self._object_combo = self._lock(ui.ComboBox(default_idx, *self._objects))
-                    self._lock(ui.Button("Load Object", width=110, clicked_fn=self._on_load_object))
-                    self._lock(ui.Button("Read Pose", width=90,
-                                         clicked_fn=self._on_read_object_pose))
-                with ui.HStack(height=22, spacing=6):
-                    marker_toggle = ui.CheckBox(width=20)
-                    marker_toggle.model.set_value(False)
-                    marker_toggle.model.add_value_changed_fn(
-                        lambda _m: self._toggle_marker_pose_rows())
-                    self._lock(marker_toggle)
-                    self._fields["marker_pose_rows"] = marker_toggle.model
-                    ui.Label("Use ArUco marker", width=180)
-                # 프레임 선택은 두 모드 공통이다 — ArUco 를 켜든 끄든 "이 숫자가 어느
-                # 기준인가"는 항상 답이 필요한 질문이다. 끄면 아래 Object pose 가, 켜면
-                # Marker pose 가 이 프레임으로 해석된다("Object in marker" 는 마커 로컬이라
-                # 프레임과 무관하다). 스테이지 world 원점 = base_link 라 index 0 은 무변환.
-                with ui.HStack(height=22, spacing=6):
-                    ui.Label("Frame", width=110)
-                    self._pose_frame_combo = self._lock(ui.ComboBox(0, *POSE_FRAMES))
-                    self._pose_frame_combo.model.get_item_value_model()\
-                        .add_value_changed_fn(lambda _m: self._on_pose_frame_changed())
-                    self._pose_frame_index = 0
-                with ui.HStack(height=22, spacing=6) as row_pos:
-                    ui.Label("Object pose (m)", width=110)
-                    ui.Label("x", width=10)
-                    self._fields["obj_x"] = self._num_field(0.0, width=64)
-                    ui.Label("y", width=10)
-                    self._fields["obj_y"] = self._num_field(0.0, width=64)
-                    ui.Label("z", width=10)
-                    self._fields["obj_z"] = self._num_field(0.0, width=64)
-                with ui.HStack(height=22, spacing=6) as row_rot:
-                    ui.Label("Object rotvec", width=110)
-                    ui.Label("rx", width=16)
-                    self._fields["obj_rx"] = self._num_field(0.0, width=64)
-                    ui.Label("ry", width=16)
-                    self._fields["obj_ry"] = self._num_field(0.0, width=64)
-                    ui.Label("rz", width=16)
-                    self._fields["obj_rz"] = self._num_field(0.0, width=64)
-                self._pose_rows = [row_pos, row_rot]
-                # T_base_link_object = T_base_link_marker @ T_marker_object.
-                # 마커 pose 는 위의 공용 Frame 콤보로 해석된다(ArUco 측정은 보통 UR 'base').
-                with ui.HStack(height=22, spacing=6) as marker_pos_row:
-                    ui.Label("Marker pose (m)", width=110)
-                    ui.Label("x", width=10)
-                    self._fields["marker_x"] = self._num_field(0.0, width=64)
-                    ui.Label("y", width=10)
-                    self._fields["marker_y"] = self._num_field(0.0, width=64)
-                    ui.Label("z", width=10)
-                    self._fields["marker_z"] = self._num_field(0.0, width=64)
-                with ui.HStack(height=22, spacing=6) as marker_rot_row:
-                    ui.Label("Marker rotvec", width=110)
-                    ui.Label("rx", width=16)
-                    self._fields["marker_rx"] = self._num_field(0.0, width=64)
-                    ui.Label("ry", width=16)
-                    self._fields["marker_ry"] = self._num_field(0.0, width=64)
-                    ui.Label("rz", width=16)
-                    self._fields["marker_rz"] = self._num_field(0.0, width=64)
-                with ui.HStack(height=22, spacing=6) as marker_obj_pos_row:
-                    ui.Label("Object in marker (m)", width=110)
-                    ui.Label("x", width=10)
-                    self._fields["marker_obj_x"] = self._num_field(0.0, width=64)
-                    ui.Label("y", width=10)
-                    self._fields["marker_obj_y"] = self._num_field(0.0, width=64)
-                    ui.Label("z", width=10)
-                    self._fields["marker_obj_z"] = self._num_field(0.0, width=64)
-                with ui.HStack(height=22, spacing=6) as marker_obj_rot_row:
-                    ui.Label("Object rotvec", width=110)
-                    ui.Label("rx", width=16)
-                    self._fields["marker_obj_rx"] = self._num_field(0.0, width=64)
-                    ui.Label("ry", width=16)
-                    self._fields["marker_obj_ry"] = self._num_field(0.0, width=64)
-                    ui.Label("rz", width=16)
-                    self._fields["marker_obj_rz"] = self._num_field(0.0, width=64)
-                with ui.HStack(height=22, spacing=6) as marker_visual_row:
-                    ui.Label("Marker size (m)", width=110)
-                    self._fields["marker_size"] = self._num_field(
-                        ARUCO_MARKER_DEFAULT_SIZE_M, width=80)
-                    self._lock(ui.Button("Show Marker", width=110,
-                                         clicked_fn=self._on_show_aruco_marker))
-                    self._lock(ui.Button("Hide Marker", width=110,
-                                         clicked_fn=self._on_hide_aruco_marker))
-                self._marker_pose_rows = [
-                    marker_pos_row, marker_rot_row,
-                    marker_obj_pos_row, marker_obj_rot_row, marker_visual_row,
-                ]
-                self._toggle_marker_pose_rows()
-                # 배치 적용 버튼은 따로 없다 — "Load Object" 가 곧 적용이다. 예전에는
-                # "Set Object Pose" 가 별도로 있었지만 Load Object 가 그 함수를 그대로
-                # 호출해 기능이 완전히 겹쳤다(Load ⊃ Set).
-                # The app has already loaded the initial object before constructing
-                # this window. Seed direct World fields from that live stage pose.
-                self._sync_pose_fields_from_stage()
-                with ui.HStack(height=22, spacing=6):
-                    ui.Label("Viewpoints (h5)", width=110)
-                    self._lock(ui.StringField(model=self._h5_path_model))
-                    self._lock(ui.Button("Browse...", width=80, clicked_fn=self._on_browse_h5))
-                with ui.HStack(height=28, spacing=6):
-                    self._lock(ui.Button("Show Viewpoints", clicked_fn=self._on_show_viewpoints))
-                    self._lock(ui.Button("Clear Viewpoints", clicked_fn=self._on_clear_viewpoints))
-                # 카메라 스펙 입력은 Preview / Execute 패널로 옮겼다. Show Viewpoints 는
-                # 여전히 h5 스냅샷으로 그 공유 스펙을 채워준다(camera.sync_spec_from_h5).
-
-    # ------------------------------------------------------------------
-    # Scan Object panel — 도면 없는 물체: ROI → 계획 → 촬영 → 복원
-    # ------------------------------------------------------------------
     def _build_panel_solve_ik(self):
         """IK 후보를 풀어 data/{object}/ik/{N}/*.h5 로 저장하는 단계.
 
@@ -1306,546 +1171,6 @@ class PipelineWindow:
             ik_seed=IK_RANDOM_SEED, base_ref=base_ref,
             front_reach_deg=90.0 if self._get_field("glns_front_reach", bool) else None)
 
-    def _on_load_object(self):
-        """Load/replace object geometry, then apply the selected placement mode.
-
-        이 버튼 하나가 "기하 로드"와 "배치 적용"을 다 한다 — 예전의 별도 "Set Object Pose"
-        는 여기서 부르는 것과 완전히 같은 함수라 중복이었다.
-
-        같은 물체를 다시 누를 때는 USD 재참조를 건너뛴다. ``load_target_object`` 는 물체
-        prim 을 delete 하고 다시 만드는데, viewpoint 오버레이가 그 prim **밑에**
-        (``/World/target_object/Viewpoints``) 살아서 숫자만 미세조정할 때마다 점이 통째로
-        지워졌다. 기하가 그대로면 재로드는 아무 이득이 없다.
-        """
-        import omni.usd
-
-        idx = self._object_combo.model.get_item_value_model().get_value_as_int()
-        obj = self._objects[idx]
-        usd_path = PROJECT_ROOT / "data" / obj / "mesh" / "source.usd"
-        if not usd_path.exists():
-            self._append_log(
-                f"[object] '{obj}' has no source.usd - build it once, then retry:\n"
-                f"  uv run scripts/setup/build_object_usd.py --object {obj}")
-            return
-
-        stage = omni.usd.get_context().get_stage()
-        prim = stage.GetPrimAtPath(TARGET_OBJECT_PRIM)
-        on_stage = bool(prim and prim.IsValid())
-        reload_geometry = not (on_stage and obj == self._current_object)
-
-        if reload_geometry:
-            self._append_log(f"[object] loading '{obj}' ...")
-            try:
-                urctl.load_target_object(obj)
-            except Exception as e:
-                self._append_log(f"[object] load failed: {e}")
-                return
-            self._current_object = obj
-            self.camera.invalidate_object_geometry()
-
-        # Place it from the currently selected mode: direct base_link fields, or
-        # ArUco marker + marker-local object pose.
-        self._on_set_object_pose()
-        self._append_log(
-            f"[object] loaded '{obj}' and placed from the current fields."
-            if reload_geometry else
-            f"[object] '{obj}' already on stage - re-placed from the current fields "
-            "(geometry kept, viewpoints preserved).")
-
-    def _toggle_marker_pose_rows(self):
-        """Switch between direct World pose and marker-relative placement."""
-        show = bool(self._fields["marker_pose_rows"].get_value_as_bool())
-        for row in getattr(self, "_pose_rows", []):
-            try:
-                row.visible = not show
-            except Exception:  # noqa: BLE001 -- best-effort UI refresh
-                pass
-        for row in getattr(self, "_marker_pose_rows", []):
-            try:
-                row.visible = show
-            except Exception:  # noqa: BLE001 -- best-effort UI refresh
-                pass
-        if show and not self._marker_pose_initialized:
-            self._sync_marker_fields_from_stage()
-        if not show:
-            self._on_hide_aruco_marker(log=False)
-
-    def _sync_marker_fields_from_stage(self):
-        """Seed marker pose from the object; marker->object starts as identity."""
-        pose = self._read_object_world_pose()
-        if pose is None:
-            return
-        pos, quat = pose
-        if self._pose_frame_is_ur_base():
-            pos, quat = swap_ur_base_frame(pos, quat)
-        rotvec = quat_to_rotvec(quat)
-        values = {
-            "marker_x": pos[0], "marker_y": pos[1], "marker_z": pos[2],
-            "marker_rx": rotvec[0], "marker_ry": rotvec[1], "marker_rz": rotvec[2],
-            "marker_obj_x": 0.0, "marker_obj_y": 0.0, "marker_obj_z": 0.0,
-            "marker_obj_rx": 0.0, "marker_obj_ry": 0.0, "marker_obj_rz": 0.0,
-        }
-        for key, value in values.items():
-            self._fields[key].set_value(float(value))
-        self._marker_pose_initialized = True
-
-    def _sync_pose_fields_from_stage(self):
-        """스테이지의 현재 물체 pose 를 직접 pose 입력칸에 채운다.
-
-        Read Pose와 Load Object(=배치 적용)가 같은 값을 보게 해서, 기즈모로 대충 맞춘 뒤
-        숫자로 미세조정하는 흐름이 가능하다. 회전벡터로 채우므로 왕복이 무손실이다.
-        """
-        pose = self._read_object_world_pose()
-        if pose is None:
-            return
-        pos, quat = pose
-        if self._pose_frame_is_ur_base():      # 스테이지는 base_link — 표시 프레임으로 변환
-            pos, quat = swap_ur_base_frame(pos, quat)
-        px, py, pz = pos
-        rotvec = quat_to_rotvec(quat)
-        for key, value in (("obj_x", px), ("obj_y", py), ("obj_z", pz),
-                           ("obj_rx", rotvec[0]), ("obj_ry", rotvec[1]),
-                           ("obj_rz", rotvec[2])):
-            self._fields[key].set_value(float(value))
-
-    def _pose_frame_is_ur_base(self) -> bool:
-        """Whether the pose input fields are expressed in UR ``base`` (not ``base_link``)."""
-        if self._pose_frame_combo is None:
-            return False
-        idx = self._pose_frame_combo.model.get_item_value_model().get_value_as_int()
-        return idx == 1
-
-    def _on_pose_frame_changed(self):
-        """Re-express the entered numbers in the newly selected frame.
-
-        프레임만 바꿨을 때 칸의 숫자가 그대로면 **같은 숫자가 다른 물리 위치를 뜻하게**
-        된다 — 조용히 물체를 반대편으로 옮기는 실수다. 그래서 표시값을 변환해 물리적
-        pose 를 보존한다. base ↔ base_link 는 Rz(180°) 자기역이라 토글마다 한 번 swap 하면
-        된다. 마커 로컬 오브젝트 pose 는 프레임과 무관하므로 건드리지 않는다.
-        """
-        idx = self._pose_frame_combo.model.get_item_value_model().get_value_as_int()
-        if idx == self._pose_frame_index:
-            return
-        self._pose_frame_index = idx
-        for pos_keys, rot_keys in ((("obj_x", "obj_y", "obj_z"),
-                                    ("obj_rx", "obj_ry", "obj_rz")),
-                                   (("marker_x", "marker_y", "marker_z"),
-                                    ("marker_rx", "marker_ry", "marker_rz"))):
-            pos = np.array([self._get_field(k, float) for k in pos_keys], dtype=np.float64)
-            rotvec = np.array([self._get_field(k, float) for k in rot_keys], dtype=np.float64)
-            pos, quat = swap_ur_base_frame(pos, rotvec_to_quat(rotvec))
-            rotvec = quat_to_rotvec(quat)
-            for key, value in zip(pos_keys + rot_keys, (*pos, *rotvec)):
-                self._fields[key].set_value(float(value))
-        from isaacsim.core.utils import prims
-        if prims.is_prim_path_valid(ARUCO_MARKER_PRIM):
-            self._on_show_aruco_marker(log=False)
-        self._append_log(f"[object] pose input frame = {POSE_FRAMES[idx]} "
-                         "(entered values converted, physical pose unchanged)")
-
-    def _marker_pose_base_link_from_fields(self):
-        """Read marker UI fields and return its pose in stage/base_link coordinates."""
-        marker_pos = np.array([
-            self._get_field("marker_x", float),
-            self._get_field("marker_y", float),
-            self._get_field("marker_z", float),
-        ], dtype=np.float64)
-        marker_rotvec = np.array([
-            self._get_field("marker_rx", float),
-            self._get_field("marker_ry", float),
-            self._get_field("marker_rz", float),
-        ], dtype=np.float64)
-        marker_quat = rotvec_to_quat(marker_rotvec)
-        if self._pose_frame_is_ur_base():
-            return (*swap_ur_base_frame(marker_pos, marker_quat), marker_pos, marker_rotvec)
-        return marker_pos, marker_quat, marker_pos, marker_rotvec
-
-    def _on_show_aruco_marker(self, log: bool = True):
-        """Draw a square marker and XYZ axes at the entered marker pose."""
-        import omni.usd
-        from isaacsim.core.utils import prims
-        from pxr import Gf, UsdGeom, Vt
-
-        size = self._get_field("marker_size", float)
-        if not np.isfinite(size) or size <= 0.0:
-            self._append_log("[aruco] marker size must be a positive value in meters.")
-            return
-        marker_pos_bl, marker_quat_bl, _, _ = self._marker_pose_base_link_from_fields()
-        if prims.is_prim_path_valid(ARUCO_MARKER_PRIM):
-            prims.delete_prim(ARUCO_MARKER_PRIM)
-
-        stage = omni.usd.get_context().get_stage()
-        root = UsdGeom.Xform.Define(stage, ARUCO_MARKER_PRIM)
-        root_matrix = Gf.Matrix4d()
-        root_matrix.SetTransform(
-            Gf.Rotation(Gf.Quatd(*(float(v) for v in marker_quat_bl))),
-            Gf.Vec3d(*(float(v) for v in marker_pos_bl)),
-        )
-        root_xf = UsdGeom.Xformable(root.GetPrim())
-        root_xf.ClearXformOpOrder()
-        root_xf.AddTransformOp().Set(root_matrix)
-
-        # Marker local XY is its printed plane; +Z is the marker normal.
-        plate = UsdGeom.Cube.Define(stage, f"{ARUCO_MARKER_PRIM}/Plate")
-        plate.CreateSizeAttr(1.0)
-        plate.CreateDisplayColorAttr([Gf.Vec3f(0.02, 0.02, 0.02)])
-        scale = Gf.Matrix4d().SetScale(Gf.Vec3d(
-            float(size), float(size), ARUCO_MARKER_THICKNESS_M))
-        translate = Gf.Matrix4d().SetTranslate(Gf.Vec3d(
-            0.0, 0.0, -ARUCO_MARKER_THICKNESS_M / 2.0))
-        plate_xf = UsdGeom.Xformable(plate.GetPrim())
-        plate_xf.ClearXformOpOrder()
-        plate_xf.AddTransformOp().Set(scale * translate)
-
-        # A small asymmetric white-cell pattern makes the square recognizable as
-        # a marker and makes 90-degree rotations visible. It is a preview, not a
-        # decodable texture or a specific ArUco dictionary ID.
-        cell_size = size * 0.16
-        for index, (cx, cy) in enumerate(((-0.18, 0.18), (0.18, 0.18), (-0.18, -0.18))):
-            cell = UsdGeom.Cube.Define(stage, f"{ARUCO_MARKER_PRIM}/Cell_{index}")
-            cell.CreateSizeAttr(1.0)
-            cell.CreateDisplayColorAttr([Gf.Vec3f(0.95, 0.95, 0.95)])
-            cell_scale = Gf.Matrix4d().SetScale(Gf.Vec3d(
-                float(cell_size), float(cell_size), ARUCO_MARKER_THICKNESS_M * 0.2))
-            cell_translate = Gf.Matrix4d().SetTranslate(Gf.Vec3d(
-                float(cx * size), float(cy * size), ARUCO_MARKER_THICKNESS_M * 0.1))
-            cell_xf = UsdGeom.Xformable(cell.GetPrim())
-            cell_xf.ClearXformOpOrder()
-            cell_xf.AddTransformOp().Set(cell_scale * cell_translate)
-
-        axis_len = max(size * 0.75, 0.02)
-        axis_width = max(size * 0.025, 0.001)
-        axes = UsdGeom.BasisCurves.Define(stage, f"{ARUCO_MARKER_PRIM}/Axes")
-        axes.CreateTypeAttr(UsdGeom.Tokens.linear)
-        axes.CreateWrapAttr(UsdGeom.Tokens.nonperiodic)
-        axes.CreateCurveVertexCountsAttr(Vt.IntArray([2, 2, 2]))
-        axes.CreatePointsAttr(Vt.Vec3fArray([
-            Gf.Vec3f(0, 0, 0), Gf.Vec3f(axis_len, 0, 0),
-            Gf.Vec3f(0, 0, 0), Gf.Vec3f(0, axis_len, 0),
-            Gf.Vec3f(0, 0, 0), Gf.Vec3f(0, 0, axis_len),
-        ]))
-        axes.CreateWidthsAttr(Vt.FloatArray([axis_width] * 6))
-        axes.CreateDisplayColorPrimvar(UsdGeom.Tokens.uniform).Set(Vt.Vec3fArray([
-            Gf.Vec3f(1.0, 0.1, 0.1),
-            Gf.Vec3f(0.1, 1.0, 0.1),
-            Gf.Vec3f(0.1, 0.4, 1.0),
-        ]))
-        if log:
-            self._append_log(
-                f"[aruco] marker shown at {ARUCO_MARKER_PRIM}, size_m={size:.4f}")
-
-    def _on_hide_aruco_marker(self, log: bool = True):
-        """Remove only the ArUco marker preview; object placement is unchanged."""
-        from isaacsim.core.utils import prims
-
-        existed = prims.is_prim_path_valid(ARUCO_MARKER_PRIM)
-        if existed:
-            prims.delete_prim(ARUCO_MARKER_PRIM)
-        if log:
-            self._append_log(
-                "[aruco] marker preview hidden." if existed else
-                "[aruco] no marker preview to hide.")
-
-    def _on_set_object_from_marker(self):
-        """Apply ``T_base_link_marker @ T_marker_object`` to the target object."""
-        import omni.usd
-
-        stage = omni.usd.get_context().get_stage()
-        marker_pos_bl, marker_quat_bl, marker_pos, marker_rotvec = \
-            self._marker_pose_base_link_from_fields()
-        from_ur = self._pose_frame_is_ur_base()
-
-        object_local_pos = np.array([
-            self._get_field("marker_obj_x", float),
-            self._get_field("marker_obj_y", float),
-            self._get_field("marker_obj_z", float),
-        ], dtype=np.float64)
-        object_local_rotvec = np.array([
-            self._get_field("marker_obj_rx", float),
-            self._get_field("marker_obj_ry", float),
-            self._get_field("marker_obj_rz", float),
-        ], dtype=np.float64)
-        object_local_quat = rotvec_to_quat(object_local_rotvec)
-        object_pos_bl, object_quat_bl = compose_pose(
-            marker_pos_bl, marker_quat_bl, object_local_pos, object_local_quat)
-
-        if not self._place_object_at(object_pos_bl, object_quat_bl):
-            return
-        if stage.GetPrimAtPath(ARUCO_MARKER_PRIM).IsValid():
-            self._on_show_aruco_marker(log=False)
-
-        marker_src = POSE_FRAMES[1] if from_ur else POSE_FRAMES[0]
-        out_rotvec = quat_to_rotvec(object_quat_bl)
-        lines = [
-            f"[object] marker ({marker_src}) pos = "
-            + " ".join(f"{v:.4f}" for v in marker_pos)
-            + "  rotvec " + " ".join(f"{v:.4f}" for v in marker_rotvec),
-            "[object] object in marker pos = "
-            + " ".join(f"{v:.4f}" for v in object_local_pos)
-            + "  rotvec " + " ".join(f"{v:.4f}" for v in object_local_rotvec),
-            "[object] composed pose (base_link) = "
-            + " ".join(f"{v:.4f}" for v in object_pos_bl)
-            + "  rotvec " + " ".join(f"{v:.4f}" for v in out_rotvec),
-        ]
-        self._append_log("\n".join(lines))
-
-    def _place_object_at(self, pos_bl, quat_bl):
-        """물체 prim 을 base_link pose 로 놓고, 거기서 파생되는 것들을 같이 갱신한다.
-
-        직접 입력 경로와 ArUco 경로가 공유한다. **support 기둥까지 여기서 다시 계산한다**:
-        기둥은 테이블 상면과 물체 바닥 사이를 채우도록 ``sync_support_to_target()`` 이
-        WALLS 안의 support dict 를 제자리에서 고쳐 만드는 파생물이다. 예전에는 여기서
-        ``TARGET_OBJECT`` 만 갱신하고 곧장 ``spawn_scene_obstacles`` 를 불러서, 기둥이 직전
-        위치·높이 그대로 다시 그려졌다(= 물체만 움직이고 기둥은 안 따라오는 증상).
-        ``load_target_object`` 는 ``apply_object_placement`` 안에서 sync 를 타서 멀쩡했기에
-        수동 배치에서만 어긋났다.
-
-        Returns True if the prim existed and was placed.
-        """
-        import omni.usd
-        from pxr import Gf, UsdGeom
-
-        stage = omni.usd.get_context().get_stage()
-        prim = stage.GetPrimAtPath(TARGET_OBJECT_PRIM)
-        if not prim or not prim.IsValid():
-            self._append_log(
-                "[object] no target prim on stage - click 'Load Object' first.")
-            return False
-
-        # XFormPrim 경로(create_prim position=/orientation=)를 쓰지 않는 이유는
-        # scene.load_target_object 주석 참고 — 재생 중에는 physics/Fabric 을 타서 어긋난다.
-        M = Gf.Matrix4d()
-        M.SetTransform(
-            Gf.Rotation(Gf.Quatd(*(float(v) for v in quat_bl))),
-            Gf.Vec3d(*(float(v) for v in pos_bl)),
-        )
-        xf = UsdGeom.Xformable(prim)
-        xf.ClearXformOpOrder()
-        xf.AddTransformOp().Set(M)
-
-        _cfg_module.TARGET_OBJECT["position"] = np.asarray(pos_bl, dtype=np.float64).copy()
-        _cfg_module.TARGET_OBJECT["rotation"] = np.asarray(quat_bl, dtype=np.float64).copy()
-        try:
-            support = _cfg_module.sync_support_to_target()
-            self._append_log(
-                "[object] support pillar -> pos_m "
-                + " ".join(f"{v:.4f}" for v in support["position"])
-                + f"  height_m {float(support['dimensions'][2]):.4f}")
-        except ValueError as exc:
-            # 물체 바닥이 테이블 상면보다 낮으면 기둥이 성립하지 않는다. 배치 자체는
-            # 살려두되(기즈모로 계속 조정할 수 있어야 한다) 왜 안 따라왔는지는 말해준다.
-            self._append_log(f"[object] support pillar NOT updated: {exc}")
-        except Exception as exc:  # noqa: BLE001 — 시각 갱신 실패가 배치를 막지는 않는다
-            self._append_log(f"[object] support pillar update skipped: {exc}")
-
-        # 화면에 보이는 것이 곧 플래너의 충돌 월드가 되도록 장애물을 다시 그린다
-        # (생성 서브프로세스는 스테이지 pose 를 인자로 따로 받는다).
-        try:
-            urctl.spawn_scene_obstacles(_cfg_module)
-        except Exception as exc:  # noqa: BLE001 — 시각 갱신 실패가 배치를 막지는 않는다
-            self._append_log(f"[object] obstacle visual refresh skipped: {exc}")
-
-        self.camera.invalidate_object_geometry()
-        return True
-
-    def _on_set_object_pose(self):
-        """Apply the direct pose fields, or the ArUco-relative pose, per the mode."""
-        if self._fields["marker_pose_rows"].get_value_as_bool():
-            self._on_set_object_from_marker()
-            return
-
-        pos_in = np.array([
-            self._get_field("obj_x", float),
-            self._get_field("obj_y", float),
-            self._get_field("obj_z", float),
-        ], dtype=np.float64)
-        rotvec_in = np.array([self._get_field("obj_rx", float),
-                              self._get_field("obj_ry", float),
-                              self._get_field("obj_rz", float)], dtype=np.float64)
-        quat_in = rotvec_to_quat(rotvec_in)
-
-        from_ur = self._pose_frame_is_ur_base()
-        pos_bl, quat_bl = swap_ur_base_frame(pos_in, quat_in) if from_ur else (pos_in, quat_in)
-        if not self._place_object_at(pos_bl, quat_bl):
-            return
-
-        self._append_log(
-            f"[object] pose set ({POSE_FRAMES[1 if from_ur else 0]}) pos_m="
-            + " ".join(f"{v:.4f}" for v in pos_in)
-            + " rotvec_rad=" + " ".join(f"{v:.4f}" for v in rotvec_in)
-            + ("\n[object] -> base_link pos_m="
-               + " ".join(f"{v:.4f}" for v in pos_bl)
-               + " rotvec_rad=" + " ".join(f"{v:.4f}" for v in quat_to_rotvec(quat_bl))
-               if from_ur else ""))
-
-    def _on_read_object_pose(self):
-        """Read the live stage object pose, fill direct fields, and log ASCII values."""
-        pose = self._read_object_world_pose()
-        if pose is None:
-            self._append_log("[object] no target prim on stage - Load Object first.")
-            return
-        pos, quat = pose
-        self._sync_pose_fields_from_stage()
-        from_ur = self._pose_frame_is_ur_base()
-        if from_ur:      # 스테이지는 base_link — 입력칸에 채운 것과 같은 프레임으로 보고한다
-            pos, quat = swap_ur_base_frame(pos, quat)
-        rx, ry, rz = pos
-        rotvec = quat_to_rotvec(quat)
-        w, x, y, z = quat
-        self._append_log(
-            f"[object-pose] frame={POSE_FRAMES[1 if from_ur else 0]} "
-            f"pos_m={rx:.6f} {ry:.6f} {rz:.6f}\n"
-            f"[object-pose] quat_wxyz={w:.6f} {x:.6f} {y:.6f} {z:.6f}\n"
-            "[object-pose] rotvec_rad=" + " ".join(f"{v:.6f}" for v in rotvec))
-
-    def _read_object_world_pose(self):
-        """World pose of /World/target_object → (pos_robot (x,y,z), quat (w,x,y,z)) or None.
-
-        스테이지 world 가 곧 base_link 라 변환이 없다 — 읽은 값이 그대로 robot frame 이다
-        (config.py 프레임 규약).
-        """
-        import omni.usd
-        from pxr import UsdGeom
-
-        stage = omni.usd.get_context().get_stage()
-        prim = stage.GetPrimAtPath(TARGET_OBJECT_PRIM)
-        if not prim or not prim.IsValid():
-            return None
-        m = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(0.0)
-        t = m.ExtractTranslation()
-        q = m.ExtractRotationQuat()  # Gf.Quatd, (w,x,y,z) via GetReal/GetImaginary
-        w = float(q.GetReal())
-        x, y, z = (float(v) for v in q.GetImaginary())
-        pos_robot = (float(t[0]), float(t[1]), float(t[2]))
-        return pos_robot, (w, x, y, z)
-
-    @staticmethod
-    def _parse_h5_meta(h5_path: str):
-        """Derive (object, num_viewpoints) from a standard viewpoints path
-        ``data/{object}/viewpoint/{N}/file.h5``. Either may be None if the path
-        is off-layout."""
-        parts = Path(h5_path).parts
-        obj = None
-        num = None
-        if "data" in parts:
-            i = parts.index("data")
-            if i + 1 < len(parts):
-                obj = parts[i + 1]
-        if "viewpoint" in parts:
-            j = parts.index("viewpoint")
-            if j + 1 < len(parts) and parts[j + 1].isdigit():
-                num = int(parts[j + 1])
-        return obj, num
-
-    @staticmethod
-    def _load_camera_viewpoint_points(h5_path: str):
-        """Return camera viewpoint points in the target object's local frame."""
-        from core.viewpoint.storage import load_viewpoints_hdf5
-
-        viewpoint = load_viewpoints_hdf5(h5_path)
-        positions = viewpoint.positions
-        normals = viewpoint.normals
-        wd_m = viewpoint.working_distance_m
-
-        n = np.linalg.norm(normals, axis=1, keepdims=True)
-        safe_normals = np.divide(
-            normals, n,
-            out=np.zeros_like(normals),
-            where=n > 1e-12,
-        )
-        return positions + safe_normals * wd_m, wd_m
-
-    def _draw_camera_viewpoint_points(self, points_local, colors=None, opacity: float = 0.9,
-                                      highlight: Optional[int] = None):
-        """뷰포인트 점들을 물체 로컬 좌표로 그린다.
-
-        ``highlight`` 를 주면 그 인덱스 하나만 크고 노랗게 — tilt 중심으로 어느 점을 골랐는지
-        스테이지에서 바로 보이게 한다(색 배열이 이미 있으면 그 점만 덮어쓴다).
-        """
-        import omni.usd
-        from pxr import Gf, UsdGeom, Vt
-
-        stage = omni.usd.get_context().get_stage()
-        self._delete_viewpoint_points(log=False)
-
-        widths = [VIEWPOINT_POINT_WIDTH_M] * len(points_local)
-        if highlight is not None and 0 <= highlight < len(points_local):
-            widths[highlight] = VIEWPOINT_POINT_WIDTH_M * VIEWPOINT_HIGHLIGHT_SCALE
-            colors = (list(colors) if colors is not None
-                      else [(0.0, 0.85, 1.0)] * len(points_local))
-            colors[highlight] = (1.0, 0.85, 0.0)
-
-        UsdGeom.Xform.Define(stage, VIEWPOINTS_ROOT_PRIM)
-        points = UsdGeom.Points.Define(stage, VIEWPOINTS_POINTS_PRIM)
-        points.CreatePointsAttr(Vt.Vec3fArray([
-            Gf.Vec3f(float(p[0]), float(p[1]), float(p[2]))
-            for p in points_local
-        ]))
-        points.CreateWidthsAttr(Vt.FloatArray(widths))
-
-        if colors is None:
-            points.CreateDisplayColorAttr(Vt.Vec3fArray([Gf.Vec3f(0.0, 0.85, 1.0)]))
-        elif len(colors) == len(points_local):
-            color_primvar = points.CreateDisplayColorPrimvar(UsdGeom.Tokens.vertex)
-            color_primvar.Set(Vt.Vec3fArray([
-                Gf.Vec3f(float(c[0]), float(c[1]), float(c[2]))
-                for c in colors
-            ]))
-        else:
-            raise ValueError(
-                f"color count {len(colors)} does not match point count {len(points_local)}"
-            )
-
-        points.CreateDisplayOpacityAttr(Vt.FloatArray([float(opacity)]))
-
-    def _on_show_viewpoints(self):
-        """Visualize camera viewpoints from the selected h5 as object-local USD points."""
-        h5 = self._h5_path_model.get_value_as_string().strip()
-        if not h5:
-            self._append_log("[viewpoints] pick a viewpoints .h5 first (Browse...).")
-            return
-        if not Path(h5).exists():
-            self._append_log(f"[viewpoints] h5 not found: {h5}")
-            return
-
-        import omni.usd
-
-        stage = omni.usd.get_context().get_stage()
-        target_prim = stage.GetPrimAtPath(TARGET_OBJECT_PRIM)
-        if not target_prim or not target_prim.IsValid():
-            self._append_log("[viewpoints] no target object on stage - Load Object first.")
-            return
-
-        try:
-            points_local, wd_m = self._load_camera_viewpoint_points(h5)
-        except Exception as e:
-            self._append_log(f"[viewpoints] load failed: {e}")
-            return
-        # Adopt this viewpoint set's camera snapshot as the FOV/range default.
-        # config 와 달라도 경고하지 않는다 — WD/FOV 는 viewpoint 생성 시 고르는 값이고
-        # (viewpoint_studio / viewpoint cli), 스펙칸이 방금 그 값으로 맞춰졌다. 기하학적으로
-        # 불가능한 WD 만 load_viewpoints_hdf5 가 잡는다(config.working_distance_error).
-        self.camera.sync_spec_from_h5(h5)
-
-        self._draw_camera_viewpoint_points(points_local)
-
-        self._append_log(
-            f"[viewpoints] displayed {len(points_local)} camera points under "
-            f"{VIEWPOINTS_ROOT_PRIM} (working distance={wd_m * 1000:.1f} mm)")
-
-    def _delete_viewpoint_points(self, log: bool):
-        from isaacsim.core.utils import prims
-
-        if prims.is_prim_path_valid(VIEWPOINTS_ROOT_PRIM):
-            prims.delete_prim(VIEWPOINTS_ROOT_PRIM)
-            if log:
-                self._append_log(f"[viewpoints] cleared {VIEWPOINTS_ROOT_PRIM}")
-        elif log:
-            self._append_log("[viewpoints] nothing to clear")
-
-    def _on_clear_viewpoints(self):
-        self._delete_viewpoint_points(log=True)
-
     def _apply_ik_reachability_result(self, h5_path: str, result_path: Path):
         if not result_path.exists():
             self._append_log(f"[ik] result JSON not found: {result_path}")
@@ -1854,7 +1179,7 @@ class PipelineWindow:
         try:
             result = json.loads(result_path.read_text(encoding="utf-8"))
             counts = np.array(result["success_counts"], dtype=np.int32)
-            points_local, wd_m = self._load_camera_viewpoint_points(h5_path)
+            points_local, wd_m = self.object.load_points(h5_path)
         except Exception as e:
             self._append_log(f"[ik] result load failed: {e}")
             return
@@ -1870,7 +1195,7 @@ class PipelineWindow:
             for count in counts
         ]
         try:
-            self._draw_camera_viewpoint_points(points_local, colors=colors, opacity=0.95)
+            self.object.draw_points(points_local, colors=colors, opacity=0.95)
         except Exception as e:
             self._append_log(f"[ik] display failed: {e}")
             return
@@ -1897,7 +1222,7 @@ class PipelineWindow:
             self._append_log(f"[ik] h5 not found: {h5}")
             return
 
-        obj, n_vp = self._parse_h5_meta(h5)
+        obj, n_vp = self.object.parse_h5_meta(h5)
         if obj is None:
             obj = (self._current_object or "").strip()
             if not obj:
@@ -1912,7 +1237,7 @@ class PipelineWindow:
                 f"'{self._current_object}'. IK/collision mesh uses '{obj}'."
             )
 
-        pose = self._read_object_world_pose()
+        pose = self.object.read_world_pose()
         if pose is None:
             self._append_log(
                 "[ik] no target object on stage - pick one in the Object dropdown "
@@ -1977,7 +1302,7 @@ class PipelineWindow:
             self._append_log(f"[generate] h5 not found: {h5}")
             return
 
-        obj, n_vp = self._parse_h5_meta(h5)
+        obj, n_vp = self.object.parse_h5_meta(h5)
         if obj is None:
             obj = (self._current_object or "").strip()
             self._append_log(
@@ -1998,7 +1323,7 @@ class PipelineWindow:
         # Read the object's live world pose (gizmo-moved) and pass it to the
         # planner. No silent fallback: if there's no target prim, abort so we
         # never plan against a stale config pose.
-        pose = self._read_object_world_pose()
+        pose = self.object.read_world_pose()
         if pose is None:
             self._append_log(
                 "[generate] no target object on stage - pick one in the Object "
@@ -2105,7 +1430,7 @@ class PipelineWindow:
         name = f"{role}_{_config.run_stamp()}.csv"
         if csv and Path(csv).parent.is_dir():
             return target_q, Path(csv).parent / name
-        _, n_vp = self._parse_h5_meta(self._h5_path_model.get_value_as_string().strip())
+        _, n_vp = self.object.parse_h5_meta(self._h5_path_model.get_value_as_string().strip())
         if n_vp is not None:
             return target_q, _config.get_trajectory_path(obj, n_vp, filename=name)
         return target_q, _config.DATA_ROOT / obj / "trajectory" / name
@@ -2260,7 +1585,7 @@ class PipelineWindow:
             return reject(
                 f"the loaded object changed ({pending['object']} -> "
                 f"{self._current_object}) - re-plan.")
-        pose = self._read_object_world_pose()
+        pose = self.object.read_world_pose()
         if pose is None:
             return reject("the target object is gone from the stage - re-plan.")
         quat = np.asarray(pose[1], dtype=np.float64)
@@ -2283,7 +1608,7 @@ class PipelineWindow:
             self._append_log(f"[{tag}] a plan or move is already running")
             return None
         obj = (self._current_object or "").strip()
-        pose = self._read_object_world_pose()
+        pose = self.object.read_world_pose()
         if not obj or pose is None:
             self._append_log(
                 f"[{tag}] no target object on stage - cannot build the collision world. "
@@ -2495,18 +1820,6 @@ class PipelineWindow:
         self._ik_h5_model.set_value(str(files[0]))
         self._append_log(f"[ik] latest: {files[0]}")
 
-    def _on_browse_h5(self):
-        """Open Omni file picker pre-rooted at data/{object}/viewpoint/."""
-        start_dir = self._start_dir_for(self._h5_path_model, "viewpoint")
-        # 고른 즉시 카메라 스펙을 그 h5 스냅샷으로 맞춘다 — 스펙 입력칸이 바로 아래 있어서
-        # 파일을 고르면 따라 바뀔 거라고 기대하게 된다(Show Viewpoints 를 눌러야만 바뀌면 놀란다).
-        self._open_file_picker("Select viewpoints .h5", self._h5_path_model,
-                               "HDF5 (*.h5)", ".h5", start_dir,
-                               on_selected=self.camera.sync_spec_from_h5)
-
-    # ------------------------------------------------------------------
-    # Preview panel callbacks
-    # ------------------------------------------------------------------
     def _on_load_preview(self):
         csv = self._csv_path_model.get_value_as_string().strip()
         if not csv:

@@ -153,7 +153,7 @@ class ScanPanel:
         5cm 어긋나도 복원이 같았고(넓어진 ROI 로 들어온 점은 장애물로 지워진다), 이 방식은 정답 bbox
         에 맞춘 ROI 와 같은 결과였다(cylinder 95.1% vs 95.0%, sample 48.1% vs 47.3%).
         """
-        pose = self.w._read_object_world_pose()
+        pose = self.w.object.read_world_pose()
         if pose is None:
             self.w._append_log("[scan] no target object on stage - Load Object first.")
             return False
@@ -233,7 +233,7 @@ class ScanPanel:
             self.w._append_log("[scan] another job is running - wait or cancel it first.")
             return
         obj = (self.w._current_object or "").strip()
-        pose = self.w._read_object_world_pose()
+        pose = self.w.object.read_world_pose()
         if not obj or pose is None:
             self.w._append_log("[scan] no target object on stage - Load Object first.")
             return
@@ -249,7 +249,7 @@ class ScanPanel:
 
         # 기즈모로 옮긴 물체를 config·지지대에 반영한다(시각물도 같이). 계획 서브프로세스에는 pose 를
         # 따로 넘긴다 — 계획에 남는 장애물이 화면과 같도록.
-        self.w._place_object_at(*pose)
+        self.w.object.place_at(*pose)
         center, radius = roi
         cmd = [
             self.w._uv, "run", "scripts/core/reconstruction/scan_plan.py",
