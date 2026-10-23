@@ -55,7 +55,6 @@ from ui.runner import SubprocessRunner  # noqa: E402
 from ui.isaac.constants import (  # noqa: E402
     GHOST_ROOT_PATH,
     GHOST_USD_NAME,
-    _SCENE_PRIM_NAME_RE,
 )
 from ui.isaac.panels.camera import CameraPanel  # noqa: E402
 from ui.isaac.panels.execute import ExecutePanel  # noqa: E402
@@ -65,6 +64,8 @@ from ui.isaac.panels.move import MovePanel  # noqa: E402
 from ui.isaac.panels.object import ObjectPanel  # noqa: E402
 from ui.isaac.panels.preview import PreviewPanel  # noqa: E402
 from ui.isaac.panels.scan import ScanPanel  # noqa: E402
+from ui.isaac.panels.scene import ScenePanel  # noqa: E402
+from ui.isaac.panels.studio import StudioPanel  # noqa: E402
 from ui.isaac.panels.speed import SpeedPanel  # noqa: E402
 from ui.isaac.panels.tilt import TiltPanel  # noqa: E402
 
@@ -132,9 +133,8 @@ class PipelineWindow:
         self._ctrl_runner = SubprocessRunner()   # Cancel 버튼의 goal 취소 (ros2 service call)
         # Viewpoint Studio(브라우저 앱)는 이 앱과 독립적인 별개 프로그램이다 — 스테이지도
         # 다른 러너도 건드리지 않고, 오래 살아 있는 서버라 작업 러너와 섞을 수 없다.
-        self._studio_runner = SubprocessRunner()
-        self._studio_status_label = None
-        self._studio_port = 8080
+        self.studio = StudioPanel(self)        # Viewpoint Studio 런처 — 자기 러너
+        self.scene = ScenePanel(self)          # prim → 씬 YAML 조각
         # 모드 발행기(mode_publisher.py) — 이 앱이 ROS 에 하는 유일한 일. 오래 사는 서브
         # 프로세스라 작업 러너와 섞지 않는다. 스택의 mode_gate 가 이 발행을 보고 집행한다.
         self._mode_pub_runner = SubprocessRunner()
@@ -224,7 +224,7 @@ class PipelineWindow:
                     self._build_panel_mode()
                     # 물체를 올리기 **전에** 오는 것: 이 앱의 입력인 viewpoint h5 를 만드는
                     # 도구다. 여기서 만들고 저장한 파일을 바로 아래 패널이 골라 쓴다.
-                    self._build_panel_viewpoint_studio()
+                    self.studio.build()
                     self.object.build()
                     # 도면 없는 물체의 입력(메시)을 만드는 곁가지 — 물체가 스테이지에 있어야 하고,
                     # 평소 흐름(IK→생성)을 밀어내지 않도록 기본 접힘이다.
@@ -240,7 +240,7 @@ class PipelineWindow:
                     self.execute.build()
                     # 워크플로(물체→생성→프리뷰→실행) 뒤, 로그 바로 위. 셀을 실측에 맞출 때만
                     # 쓰는 도구라 기본 접힘으로 눈에 안 띄게 둔다.
-                    self._build_panel_scene()
+                    self.scene.build()
                     self._build_log()
 
     def _lock(self, widget):
@@ -555,169 +555,6 @@ class PipelineWindow:
         )
         self.move.sync_buttons(idle)
 
-    def _build_panel_scene(self):
-        """활성 셀(씬) 표시 + 뷰포트에서 잰 치수를 씬 YAML 조각으로 뽑는 보조 도구.
-
-        일상 워크플로가 아니다 — 씬을 실측에 맞출 때만 쓴다. 그래서 워크플로 패널들 뒤,
-        로그 바로 위에 **기본 접힘**으로 둔다.
-
-        기즈모로 옮긴 결과는 YAML 에 적어야 계획에 반영된다(스테이지는 플래너의 진실원이
-        아니다). 이 버튼은 그 숫자를 robot frame 으로 변환해 붙여넣기 좋게 찍어줄 뿐,
-        파일은 쓰지 않는다.
-        """
-        ui = self._ui
-        frame = ui.CollapsableFrame("Scene (obstacles)", height=0, collapsed=True)
-        self._inspection_frames.append(frame)
-        with frame:
-            with ui.VStack(spacing=4):
-                with ui.HStack(height=22, spacing=6):
-                    ui.Label("Active scene", width=110)
-                    ui.Label(f"{self._scene}  (workcell/scenes/{self._scene}.yaml)")
-                with ui.HStack(height=28, spacing=6):
-                    self._lock(ui.Button("Log Selected Prim as YAML",
-                                         clicked_fn=self._on_log_selected_prim_yaml))
-
-    def _on_log_selected_prim_yaml(self):
-        """뷰포트에서 고른 prim 의 pose/치수를 씬 YAML 조각으로 로그에 찍는다(파일은 안 쓴다).
-
-        파일을 쓰지 않는 이유: 씬 YAML 은 손으로 쓴 근거 주석을 달고 있어서 writer 가 그걸
-        날린다. 실측값은 사람이 보고 넣는 게 맞다.
-        """
-        import omni.usd
-        from pxr import Gf, Usd, UsdGeom
-
-        try:
-            selection = omni.usd.get_context().get_selection()
-            paths = list(selection.get_selected_prim_paths())
-        except Exception as exc:      # Kit 버전마다 selection API 가 다르다 — 죽지 않고 안내만
-            self._append_log(f"[scene] selection API unavailable ({exc}) - check the Stage tree")
-            return
-        if not paths:
-            self._append_log("[scene] select a prim in the viewport or Stage tree first.")
-            return
-
-        stage = omni.usd.get_context().get_stage()
-        # BBoxCache 는 참조된 USD(테이블 등) 같은 임의 prim 에도 동작한다. Xformable 의
-        # 행렬에서 ExtractRotationQuat 를 쓰면 스케일이 섞인 행렬에서 회전이 오염되므로
-        # 쓰지 않는다 — 여기서는 bbox 행렬의 basis 행을 정규화해 회전과 크기를 분리한다.
-        cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(),
-                                  [UsdGeom.Tokens.default_, UsdGeom.Tokens.render],
-                                  useExtentsHint=True)
-        for path in paths:
-            prim = stage.GetPrimAtPath(path)
-            if not prim or not prim.IsValid():
-                self._append_log(f"[scene] {path}: not a valid prim")
-                continue
-            bound = cache.ComputeWorldBound(prim)
-            rng = bound.GetRange()
-            if rng.IsEmpty():
-                self._append_log(f"[scene] {path}: no bbox (Xform-only prim?)")
-                continue
-
-            m = bound.GetMatrix()
-            # bbox 행렬의 basis 행 노름 = 축별 스케일. 그걸 빼내야 (a) 치수가 실제 크기가 되고
-            # (b) 남은 정규직교 행렬에서 회전을 깨끗하게 뽑을 수 있다.
-            basis = [np.array([m[r][0], m[r][1], m[r][2]], dtype=float) for r in range(3)]
-            scales = [float(np.linalg.norm(b)) or 1.0 for b in basis]
-            dims = [float(s) * k for s, k in zip(rng.GetSize(), scales)]
-            center_world = m.Transform(rng.GetMidpoint())
-            position = [float(v) for v in center_world]   # world == base_link
-
-            rot = Gf.Matrix4d()
-            for r, (b, s) in enumerate(zip(basis, scales)):
-                rot.SetRow3(r, Gf.Vec3d(*(b / s)))
-            quat = rot.ExtractRotationQuat().GetNormalized()
-            rotation = [float(quat.GetReal()), *(float(v) for v in quat.GetImaginary())]
-
-            name = _SCENE_PRIM_NAME_RE.sub("_", prim.GetName()).strip("_").lower() or "obstacle"
-            snippet = scene_config.obstacle_yaml_snippet(name, position, dims, rotation)
-            if np.any(np.asarray(dims) <= 0.0):
-                self._append_log(f"[scene] {path}: zero-sized - prim may have no geometry")
-            if urctl._is_under_root(str(path), urctl.STAGE_PATH) or \
-                    urctl._is_under_root(str(path), GHOST_ROOT_PATH):
-                self._append_log(f"[scene] note: {path} is part of the robot, not an obstacle")
-            self._append_log(
-                f"[scene] {path} -> paste into obstacles: in workcell/scenes/{self._scene}.yaml\n"
-                f"{snippet}")
-
-    def _build_panel_viewpoint_studio(self):
-        """Viewpoint Studio(브라우저 앱)를 여기서 띄운다 — 이 앱의 입력을 만드는 도구다.
-
-        Inspection 잠금(_inspection_frames/_lock)에 넣지 않는다. 스테이지도 러너도 공유하지
-        않는 **별개 프로그램**이라, 생성이 도는 중이든 MoveIt 모드든 막을 이유가 없다
-        (Pipeline/Run Mode 콤보를 잠금 목록에 넣지 않는 것과 같은 이유다).
-
-        브라우저는 열어 주지 않는다 — 컨테이너에 브라우저가 없다. 서버만 띄우고 주소를
-        로그와 상태 줄에 찍는다. 컨테이너가 host 네트워크라 호스트에서 그대로 열린다.
-        """
-        ui = self._ui
-        with ui.CollapsableFrame("Viewpoint Studio", height=0, collapsed=False):
-            with ui.VStack(spacing=4):
-                ui.Label(
-                    "Creates the viewpoints .h5 this pipeline consumes. Opens a web app - "
-                    "start it here, then open the address below in your browser.",
-                    height=30, word_wrap=True)
-                with ui.HStack(height=28, spacing=6):
-                    ui.Label("port", width=40)
-                    port_field = ui.IntField(width=70)
-                    port_field.model.set_value(self._studio_port)
-                    self._fields["studio_port"] = port_field.model
-                    self._btn_studio = ui.Button(
-                        "Open Viewpoint Studio", clicked_fn=self._on_open_viewpoint_studio)
-                    ui.Button("Stop", width=70, clicked_fn=self._on_stop_viewpoint_studio)
-                self._studio_status_label = ui.Label("", height=20)
-                self._sync_studio_status()
-
-    def _studio_url(self) -> str:
-        return f"http://localhost:{max(1, int(self._get_field('studio_port', int)))}"
-
-    def _sync_studio_status(self):
-        """상태 줄 한 줄 — 지금 도는가, 돌면 어디로 접속하는가."""
-        if self._studio_status_label is None:
-            return
-        if self._studio_runner.running:
-            self._studio_status_label.text = f"running - open {self._studio_url()}"
-            self._studio_status_label.style = {"color": 0xFF33CC33}
-        else:
-            self._studio_status_label.text = "not running"
-            self._studio_status_label.style = self._DIM_WIDGET_STYLE
-
-    def _on_open_viewpoint_studio(self):
-        """Studio 를 띄운다. 이미 돌고 있으면 주소만 다시 알려준다(죽이지 않는다)."""
-        if self._studio_runner.running:
-            self._append_log(
-                f"[studio] already running - open {self._studio_url()} in your browser.")
-            self._sync_studio_status()
-            return
-        port = max(1, int(self._get_field("studio_port", int)))
-        # 지금 물체·씬으로 연다 — Studio 의 Scan 패널이 이 앱에서 찍은 스캔을 바로 보이게.
-        shell = (f"{self._uv} run scripts/apps/viewpoint_studio.py --port {port}"
-                 f" --scene {self._scene!r}"
-                 + (f" --object {self._current_object!r}" if self._current_object else ""))
-
-        def on_exit(rc: int):
-            self._append_log(
-                "[studio] stopped." if self._studio_runner.cancelled
-                else f"[studio] exited with code {rc}."
-                     + ("  (port already in use? try another port.)" if rc != 0 else ""))
-            self._sync_studio_status()
-
-        self._append_log(f"[studio] $ {shell}")
-        self._studio_runner.start(["bash", "-c", shell], cwd=PROJECT_ROOT,
-                                  on_line=self._append_log, on_exit=on_exit)
-        self._append_log(
-            f"[studio] starting - it takes a few seconds, then open "
-            f"http://localhost:{port} in your browser.")
-        self._sync_studio_status()
-
-    def _on_stop_viewpoint_studio(self):
-        if not self._studio_runner.running:
-            self._append_log("[studio] not running.")
-            return
-        self._studio_runner.terminate()
-        self._append_log("[studio] stopping...")
-        self._sync_studio_status()
-
     def _build_log(self):
         ui = self._ui
         with ui.CollapsableFrame("Log", height=0):
@@ -817,7 +654,7 @@ class PipelineWindow:
         self.ik.pump()
         self._pub_runner.pump()
         self._ctrl_runner.pump()
-        self._studio_runner.pump()
+        self.studio.pump()
         self._mode_pub_runner.pump()
         self._mode_pub_tick(dt)
         self._sim_executor.step(dt)
@@ -1018,8 +855,8 @@ def main():
 
     # Studio 는 자기 프로세스 그룹으로 떠 있어서 앱이 닫혀도 살아남는다 — 포트를 물고
     # 남으면 다음 실행이 조용히 실패한다.
-    if window._studio_runner.running:
-        window._studio_runner.terminate()
+    if window.studio.runner.running:
+        window.studio.runner.terminate()
     # 발행이 멈추면 스택의 mode_gate 가 timeout 뒤 궤적 컨트롤러를 전부 내린다(fail-safe).
     if window._mode_pub_runner.running:
         window._mode_pub_runner.terminate()
