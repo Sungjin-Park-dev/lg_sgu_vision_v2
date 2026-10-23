@@ -38,7 +38,7 @@ def main():
             return
     if old["State"]["Running"]:
         processes = run("exec", args.container, "ps", "-eo", "stat=,args=", capture=True)
-        robot = re.compile(r"(?:ros2 launch|agx_arm_ctrl_single|move_group|rviz2|realsense2_camera_node|piper_scan.py)")
+        robot = re.compile(r"(?:ros2 launch|agx_arm_ctrl_single|move_group|rviz2|realsense2_camera_node|reconstruction_studio.py|piper_scan.py)")
         if any(robot.search(line) and not line.strip().startswith("Z") for line in processes.splitlines()):
             raise RuntimeError("Stop PiPER driver/MoveIt/RViz/camera/scan processes with Ctrl+C before migration")
     config, hc = old["Config"], old["HostConfig"]

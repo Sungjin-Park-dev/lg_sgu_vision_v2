@@ -58,7 +58,7 @@ class ScanChecks(unittest.TestCase):
             validate_holdout(reference,held,max_rotation_deg=float('nan'))
     def test_calibration_failure_feedback_resume_and_explicit_exclusion(self):
         import socket
-        from apps import piper_scan as app
+        from apps import reconstruction_studio as app
         cfg = app.read_config(ROOT / "workcell/scans/piper_d405.yaml")
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0));port = sock.getsockname()[1]
@@ -152,7 +152,7 @@ class ScanChecks(unittest.TestCase):
 
     def test_simulated_board_calibration_and_scan(self):
         import socket
-        from apps import piper_scan as app
+        from apps import reconstruction_studio as app
         cfg = app.read_config(ROOT / "workcell/scans/piper_d405.yaml")
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -303,7 +303,7 @@ class ScanChecks(unittest.TestCase):
     def test_app_capture_and_background_reconstruction(self):
         import socket
         from urllib.request import urlopen
-        from apps import piper_scan as app
+        from apps import reconstruction_studio as app
         cfg = app.read_config(ROOT / "workcell/scans/piper_d405.yaml")
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -937,7 +937,7 @@ class UrScanChecks(unittest.TestCase):
             source.sample("depth", near=now - .5)
 
     def test_app_takes_robot_and_calibration_file_from_rig_config(self):
-        from apps import piper_scan as app
+        from apps import reconstruction_studio as app
         cfg = app.read_config(ROOT / "workcell/scans/ur5e_d435f.yaml")
         self.assertEqual((cfg["robot"], cfg["label"], cfg["name"]), ("ur5e", "UR5e", "ur5e_d435f"))
         piper = app.read_config(ROOT / "workcell/scans/piper_d405.yaml")

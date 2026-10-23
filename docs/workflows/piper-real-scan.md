@@ -15,7 +15,7 @@
 
 | 코드·설정 | 내용 |
 |---|---|
-| `scripts/apps/piper_scan.py` | Viser 앱: 보정·검증·촬영·복원·현재 카메라 표시 |
+| `scripts/apps/reconstruction_studio.py` | Viser 앱: 보정·검증·촬영·복원·현재 카메라 표시 |
 | `scripts/core/realscan/capture.py` | 관절 이력·정지 판정·시간 동기화, 카메라 프레임, 촬영 세션(저장) — 로봇 종류 무관 |
 | `scripts/core/realscan/calibration.py` | ChArUco 검출, hand-eye 계산, 별도 자세 검증, 보드 depth 평면 검사 — 로봇 종류 무관 |
 | `scripts/core/realscan/piper.py` | PiPER 전용: joint1~6, URDF FK, CAN 수신 전용 SDK(송신 차단) |
@@ -52,10 +52,10 @@ docker exec -it -e ROS_DOMAIN_ID=42 ros2-jazzy-piper bash \
 
 ```bash
 docker exec -it -e ROS_DOMAIN_ID=42 ros2-jazzy-piper bash \
-  /workspace/lg_sgu_vision_v2/docker/start_piper_scan.sh --object piper_test --port 8083
+  /workspace/lg_sgu_vision_v2/docker/start_reconstruction_studio.sh --object piper_test --port 8083
 ```
 
-브라우저에서 **http://localhost:8083**를 연다. 위 명령어는 카메라와 앱 모두 ROS domain 42를 사용한다. CAN `can0`는 호스트에서 1 Mbps로 준비돼 있어야 한다. 재부팅 등으로 CAN 설정이 초기화되었으면 앱 실행 전에 호스트에서 다음을 실행한다:
+브라우저에서 **http://localhost:8083**를 연다. 패널은 단계 순서(카메라 미리보기 → 1. 카메라 장착 보정 → 2. 물체 촬영 → 3. 복원)이고, 각 버튼·칸의 설명은 마우스를 올리면 뜬다. 점군·카메라 표시 토글은 맨 아래 **표시**, 테이블·받침대 제외는 **2. 물체 촬영** 안의 **제외 영역** 에 접혀 있다. 저장된 보정이 있으면 **1. 카메라 장착 보정** 은 접힌 채 시작한다. 위 명령어는 카메라와 앱 모두 ROS domain 42를 사용한다. CAN `can0`는 호스트에서 1 Mbps로 준비돼 있어야 한다. 재부팅 등으로 CAN 설정이 초기화되었으면 앱 실행 전에 호스트에서 다음을 실행한다:
 
 ```bash
 sudo ip link set can0 down
@@ -67,7 +67,7 @@ ip -details link show can0
 
 ```bash
 docker exec -it -e ROS_DOMAIN_ID=42 ros2-jazzy-piper bash \
-  /workspace/lg_sgu_vision_v2/docker/start_piper_scan.sh --port 8083 \
+  /workspace/lg_sgu_vision_v2/docker/start_reconstruction_studio.sh --port 8083 \
   --resume-scan /workspace/lg_sgu_vision_v2/data/piper_test/scan/20261014_022204_317189
 ```
 
@@ -105,7 +105,7 @@ RGB·depth 검사는 검출한 보드를 depth 영상으로 투영하고 가장�
 
 ```bash
 docker exec -it ros2-jazzy-piper bash \
-  /workspace/lg_sgu_vision_v2/docker/start_piper_scan.sh --port 8083 \
+  /workspace/lg_sgu_vision_v2/docker/start_reconstruction_studio.sh --port 8083 \
   --resume-calibration /workspace/lg_sgu_vision_v2/workcell/calibration/samples/실제_기록폴더
 ```
 
@@ -150,7 +150,7 @@ ROI·바닥/추가 제외 설정은 run 폴더의 `plan.json`·`plan.npz`에 저
 
 ```bash
 docker exec -it -e ROS_DOMAIN_ID=42 ros2-jazzy-piper bash \
-  /workspace/lg_sgu_vision_v2/docker/start_piper_scan.sh --object orange_cup --port 8083 \
+  /workspace/lg_sgu_vision_v2/docker/start_reconstruction_studio.sh --object orange_cup --port 8083 \
   --settings-from /workspace/lg_sgu_vision_v2/data/blue_cube/scan/20261018_060802
 ```
 
@@ -209,7 +209,7 @@ python scripts/core/realscan/scan_poses.py --poses output/piper_scan_poses/*.yam
 
 ```bash
 docker exec -it ros2-jazzy-piper bash \
-  /workspace/lg_sgu_vision_v2/docker/start_piper_scan.sh --port 8083 \
+  /workspace/lg_sgu_vision_v2/docker/start_reconstruction_studio.sh --port 8083 \
   --resume-scan /workspace/lg_sgu_vision_v2/data/piper_test/scan/실제_run_이름
 ```
 
@@ -229,7 +229,7 @@ ICP를 켜면 `recon_icp.*`로 별도 저장한다. 기존 재구성 저장 형�
 
 ```bash
 docker exec -it ros2-jazzy-piper bash \
-  /workspace/lg_sgu_vision_v2/docker/start_piper_scan.sh \
+  /workspace/lg_sgu_vision_v2/docker/start_reconstruction_studio.sh \
   --view-run /workspace/lg_sgu_vision_v2/data/piper_test/scan/실제_run_이름
 ```
 
@@ -237,7 +237,7 @@ docker exec -it ros2-jazzy-piper bash \
 
 ```bash
 docker exec -it ros2-jazzy-piper bash \
-  /workspace/lg_sgu_vision_v2/docker/start_piper_scan.sh --demo --demo-frames 8
+  /workspace/lg_sgu_vision_v2/docker/start_reconstruction_studio.sh --demo --demo-frames 8
 ```
 
 데모는 `data/piper_demo/scan/`에 저장되며 실제 보정에 사용할 수 없다.
@@ -250,7 +250,7 @@ docker exec -it ros2-jazzy-piper bash \
 
 ```bash
 docker exec -it ros2-jazzy-piper bash \
-  /workspace/lg_sgu_vision_v2/docker/start_piper_scan.sh \
+  /workspace/lg_sgu_vision_v2/docker/start_reconstruction_studio.sh \
   --sim-calibration --sim-auto
 ```
 
@@ -262,7 +262,7 @@ docker exec -it ros2-jazzy-piper bash \
 
 ```bash
 docker exec -it ros2-jazzy-piper bash \
-  /workspace/lg_sgu_vision_v2/docker/start_piper_scan.sh \
+  /workspace/lg_sgu_vision_v2/docker/start_reconstruction_studio.sh \
   --sim-calibration --sim-auto --sim-depth-bias-mm 10 --port 8084
 ```
 

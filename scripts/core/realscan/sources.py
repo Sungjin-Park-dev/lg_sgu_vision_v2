@@ -1,4 +1,4 @@
-"""실물 스캔의 프레임 소스 — 앱(apps/piper_scan.py)이 같은 인터페이스(sample/preview/color_T_depth)로 쓴다.
+"""실물 스캔의 프레임 소스 — 앱(apps/reconstruction_studio.py)이 같은 인터페이스(sample/preview/color_T_depth)로 쓴다.
 
   LiveSource             ROS2 RealSense 수신 + PiPER CAN 수신 전용(piper.PassivePiper). 로봇 제어 클라이언트 없음.
   UrLiveSource           Summit ROS1 RealSense 수신(ros1) + UR RTDE 출력 수신(ur.RtdeReader). 로봇 제어 없음.

@@ -9,7 +9,7 @@ Isaac 촬영(core/isaac/scan_capture.py)의 실물판이다. 같은 저장 규�
   sources.py      프레임 소스: ROS RealSense + PiPER / 데모 / 가상 보정                 (rclpy)
 
 로봇에 명령을 보내지 않는다(PassivePiper 는 SDK 송신을 막는다). UR 셀 설정(common.config)도 읽지 않는다.
-앱: apps/piper_scan.py (ros2-jazzy-piper 컨테이너의 .venv-piper — numpy 1.x). 여기와
+앱: apps/reconstruction_studio.py (ros2-jazzy-piper 컨테이너의 .venv-piper — numpy 1.x). 여기와
 core.reconstruction 의 코드는 메인 .venv(numpy 2.x)에서도 돌아야 한다(scripts/checks/check_piper_scan.py).
 
 여기서는 아무것도 import 하지 않는다 — 하위 모듈마다 무거운 의존이 다르다.

@@ -8,4 +8,4 @@ if [[ ! -x "$SCAN_ROOT/.venv-piper/bin/python" ]]; then
   echo 'Run docker/install_piper_scan.sh inside ros2-jazzy-piper first.' >&2
   exit 1
 fi
-exec "$SCAN_ROOT/.venv-piper/bin/python" "$SCAN_ROOT/scripts/apps/piper_scan.py" "$@"
+exec "$SCAN_ROOT/.venv-piper/bin/python" "$SCAN_ROOT/scripts/apps/reconstruction_studio.py" "$@"
