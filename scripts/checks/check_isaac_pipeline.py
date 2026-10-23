@@ -129,7 +129,7 @@ if SCAN:
     run("scan.on_show_result", w.scan.on_show_result)
     run("scan.on_hide_result", w.scan.on_hide_result)
 if FULL:
-    run("generate(GLNS solve+verify)", w._on_generate)
+    run("generate.on_generate (GLNS solve+verify)", w.generate.on_generate)
     wait_runners("generate", 1500)
 print(f"[smoke] DONE — failures: {fails}", flush=True)
 try:

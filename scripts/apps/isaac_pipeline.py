@@ -39,7 +39,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
 import numpy as np
 
@@ -51,18 +51,15 @@ from core.isaac import scene as urctl  # noqa: E402
 from common import config as _cfg_module  # noqa: E402
 from common import scene_config  # noqa: E402
 from common.data_paths import discover_objects  # noqa: E402
-from common.trajectory_csv import load_trajectory_csv  # noqa: E402
-from core.glns.commands import shell_chain, solve_command, verify_command  # noqa: E402  (numpy·cuRobo 없음)
 from ui.runner import SubprocessRunner  # noqa: E402
 from ui.isaac.constants import (  # noqa: E402
-    CSV_PATH_RE,
     GHOST_ROOT_PATH,
     GHOST_USD_NAME,
-    INSPECTION_CONTROLLER,
-    MOVE_PLAN_STALE_TOL_RAD,
     _SCENE_PRIM_NAME_RE,
 )
 from ui.isaac.panels.camera import CameraPanel  # noqa: E402
+from ui.isaac.panels.execute import ExecutePanel  # noqa: E402
+from ui.isaac.panels.generate import GeneratePanel  # noqa: E402
 from ui.isaac.panels.ik import IkPanel  # noqa: E402
 from ui.isaac.panels.move import MovePanel  # noqa: E402
 from ui.isaac.panels.object import ObjectPanel  # noqa: E402
@@ -90,6 +87,8 @@ class PipelineWindow:
     """Four-panel Omni UI window: Load / Generate / Preview / Execute + Log."""
 
     LOG_MAX_LINES = 500
+    # 로봇이 움직이면 Execute 게이트(첫 행 일치)와 Plan/Move 버튼도 따라 바뀌어야 한다 — 이 주기로 재검사(스로틀).
+    EXECUTE_GATE_REFRESH_DT = 0.25
 
     def __init__(self, ghost_root_prim: str, base_link_path: str,
                  chain: "list[GhostJoint]", real_graph_path: str,
@@ -113,9 +112,7 @@ class PipelineWindow:
         self._h5_path_model = ui.SimpleStringModel("")
         # Tilt 패널 — 기준 궤적 칸·부채꼴·생성 버튼을 든다(Generate 패널 안에 그려진다).
         self.tilt = TiltPanel(self)
-        # Generate 가 쓸 IK 해 파일. 비우면 solve 가 Solve IK 옵션에 맞는 최신 파일을 고르고
-        # (없으면 새로 푼다), 채우면 그 파일만 쓴다. Check and Save IK 가 방금 쓴 파일로 채운다.
-        self._ik_h5_model = ui.SimpleStringModel("")
+        self.generate = GeneratePanel(self)    # GLNS 생성 — IK 해 파일 칸을 든다
 
         # ONE editable camera spec (mm) shared by both inspection cameras. 프리뷰 고스트와
         # 실 로봇은 같은 물리 카메라의 두 표현이라, 스펙이 갈리면 프리뷰가 실제와 다른 화각을
@@ -168,19 +165,12 @@ class PipelineWindow:
 
         # Mutable field models (created in _build).
         self._fields: dict = {}
-        self._btn_generate = None
-        self._btn_cancel_gen = None
-        self._btn_publish = None
-        self._publish_ready_label = None
-        # (csv 경로, mtime_ns, 첫 행) — 매 프레임 CSV 를 다시 읽지 않기 위한 캐시.
-        self._scan_first_row_cache: tuple = ("", 0, None)
-        self._btn_cancel_pub = None
+        self.execute = ExecutePanel(self)      # Execute Scan — 첫 행 게이트·실행기 호출
         # 장시간 작업이 도는 동안 유일하게 살아 있는 위젯(그 작업의 Cancel). None = 유휴.
         self._busy_cancel = None
         self.preview = PreviewPanel(self)      # 고스트 재생 바 — 엔진은 self._preview
         self._mode_combo = None
         self._mode_label: Optional["ui.Label"] = None
-        self._publish_hint_label: Optional["ui.Label"] = None
         self._pipeline_combo = None
         self._pipeline_label: Optional["ui.Label"] = None
         # Inspection widgets/frames locked (greyed) when pipeline mode = moveit.
@@ -245,9 +235,9 @@ class PipelineWindow:
                     # 생성기 셋(스캔/tilt/Plan to Start·HOME)이 공유하는 값이라 어느 한
                     # 생성기 밑에 넣을 수 없다. 무엇을 굽는지 정하는 값이므로 Generate 위다.
                     self.speed.build()
-                    self._build_panel_generate()
+                    self.generate.build()
                     self.preview.build()
-                    self._build_panel_publish()
+                    self.execute.build()
                     # 워크플로(물체→생성→프리뷰→실행) 뒤, 로그 바로 위. 셀을 실측에 맞출 때만
                     # 쓰는 도구라 기본 접힘으로 눈에 안 띄게 둔다.
                     self._build_panel_scene()
@@ -552,35 +542,7 @@ class PipelineWindow:
             self._mode_label.style = {
                 "color": 0xFF33CC33 if self._mode == "real" else 0xFFFF6622
             }
-        if self._publish_hint_label is not None:
-            self._publish_hint_label.text = self._publish_hint_text()
-            self._publish_hint_label.style = {
-                "color": 0xFF33CC33 if self._mode == "real" else 0xFF2277EE
-            }
-        if self._btn_publish is not None:
-            # Execute works in both sim (→ Isaac) and real (→ real robot); it is
-            # available in Inspection pipeline mode (locked in MoveIt mode).
-            # 이름에 run-mode 를 넣지 않는다 — 이 패널의 다른 버튼들과 같은 규칙이다
-            # (아래 주석). 어디로 나가는지는 Run Mode 콤보와 "[execute] target=..." 로그가 말한다.
-            self._btn_publish.text = "Execute Scan"
-            # 로봇이 CSV 첫 행에 서 있지 않으면 **누르지 못하게 한다.** 두 실행기 모두
-            # 현재 자세 → 첫 행 사이를 계획되지 않은 직선으로 메우므로(실행기 start()의
-            # start_diff 분기), 그대로 실행하면 미리 본 적 없는 길을 간다 — 2π 만큼
-            # 떨어져 있으면 한 바퀴를 돈다. Move 버튼의 move.pending 검증과 같은 취지다.
-            ready, why = self._scan_start_ready()
-            self._btn_publish.enabled = (
-                self._pipeline_mode == "inspection"
-                and not self._pub_runner.running and not self._sim_executor.running
-                and not self.scan.running and ready
-            )
-            # 이 Isaac 테마는 .enabled=False 만으로 회색이 되지 않는다(_set_inspection_ui_enabled
-            # 가 같은 이유로 스타일을 따로 준다). 눌리지 않는데 멀쩡해 보이면 착각한다.
-            self._btn_publish.style = ({} if self._btn_publish.enabled
-                                       else self._DIM_WIDGET_STYLE)
-            if self._publish_ready_label is not None:
-                self._publish_ready_label.text = why
-                self._publish_ready_label.style = {
-                    "color": 0xFF33CC33 if ready else 0xFFCC7722}
+        self.execute.sync_button()
         # Unified labels across sim/real (sim naming is the standard). "Move to Start" 는
         # 스캔·틸트 공용이다 — 두 궤적이 같은 CSV 칸을 쓰므로 하는 일이 정확히 같다.
         # _pub_runner 항이 빠져 있어 real 이동 중에 버튼이 되살아났다(기존 버그).
@@ -756,93 +718,6 @@ class PipelineWindow:
         self._append_log("[studio] stopping...")
         self._sync_studio_status()
 
-    def _build_panel_generate(self):
-        ui = self._ui
-        frame = ui.CollapsableFrame("Generate Trajectory", height=0)
-        self._inspection_frames.append(frame)
-        with frame:
-            with ui.VStack(spacing=4):
-                # 입력은 위 두 패널이 정한다: viewpoint h5("Load Object & Viewpoints"),
-                # IK 후보 옵션("Solve IK"), 시간 매김("Motion Speed"). 물체 pose 는 스테이지의
-                # 살아있는 기즈모 값이다.
-                # 어느 IK 해로 풀지는 여기서 고른다. IK 파일은 스탬프로 쌓이므로(ik/{N}/<옵션>_<시각>.h5)
-                # "최신" 이 늘 원하는 것은 아니다 — 물체를 옮기기 전 것을 다시 쓰고 싶을 수도 있다.
-                with ui.HStack(height=22, spacing=6):
-                    ui.Label("IK solutions (h5)", width=140)
-                    self._lock(ui.StringField(model=self._ik_h5_model))
-                    self._lock(ui.Button("Browse...", width=90, clicked_fn=self._on_browse_ik_h5))
-                    self._lock(ui.Button("Latest", width=70, clicked_fn=self._on_pick_latest_ik))
-                ui.Label(
-                    "Empty = the newest saved file whose options and object pose match the "
-                    "Solve IK settings (solves IK afresh if there is none). A picked file "
-                    "brings its own options; only the object pose must still match, or "
-                    "Generate stops. Check and Save IK fills this with the file it just wrote.",
-                    height=44, word_wrap=True, style=self._DIM_WIDGET_STYLE)
-                with ui.CollapsableFrame("Scan options (GLNS)", height=0, collapsed=True):
-                    with ui.VStack(spacing=4):
-                        self._fields["glns_hops"]     = self._row("--delaunay-expand-hops", 4)
-                        self._fields["glns_max_candidates"] = self._row(
-                            "--max-candidates-per-viewpoint", 32)
-                with ui.HStack(height=28, spacing=6):
-                    self._btn_generate = self._lock(ui.Button(
-                        "Generate Scan Motion", clicked_fn=self._on_generate))
-                    self._btn_cancel_gen = self._lock(ui.Button(
-                        "Cancel", clicked_fn=self._on_cancel_generate))
-                self.tilt.build()
-
-    def _build_panel_publish(self):
-        ui = self._ui
-        frame = ui.CollapsableFrame("Execute Trajectory", height=0)
-        self._inspection_frames.append(frame)
-        with frame:
-            with ui.VStack(spacing=4):
-                # self._publish_hint_label = ui.Label(self._publish_hint_text(),
-                #                                      height=28, word_wrap=True)
-                with ui.HStack(height=22, spacing=6):
-                    ui.Label("CSV path", width=80)
-                    self._lock(ui.StringField(model=self._csv_path_model))
-                    self._lock(ui.Button("Browse...", width=80, clicked_fn=self.preview.on_browse_csv))
-                # 실 카메라(InspectionCamera, ROS render product) 시각화. 스펙은 공유.
-                self.camera.build_view_ui("execute")
-                self.move.build()
-                with ui.HStack(height=28, spacing=6):
-                    self._publish_ready_label = ui.Label("", width=300)
-                    self._btn_publish = self._lock(ui.Button(
-                        "Execute Scan", clicked_fn=self._on_execute))
-                    self._btn_cancel_pub = self._lock(ui.Button(
-                        "Cancel", clicked_fn=self._on_cancel_execute))
-
-    def _scan_start_ready(self) -> tuple[bool, str]:
-        """(실행 가능한가, 이유) — 현재 자세가 Execute 대상 CSV 첫 행과 같은가.
-
-        같지 않으면 실행기가 그 사이를 **계획되지 않은 직선**으로 메운다. 2π 등가만큼
-        떨어져 있어도 값으로는 멀기 때문에 한 바퀴 도는 일이 실제로 생겼다. 매 프레임
-        불리므로 CSV 는 mtime 이 바뀔 때만 다시 읽는다.
-        """
-        csv = self._csv_path_model.get_value_as_string().strip()
-        if not csv or not Path(csv).exists():
-            return False, "no CSV selected"
-        try:
-            stamp = Path(csv).stat().st_mtime_ns
-            if self._scan_first_row_cache[:2] != (csv, stamp):
-                solutions, _times = load_trajectory_csv(csv)
-                self._scan_first_row_cache = (
-                    csv, stamp, np.asarray(solutions[0], dtype=np.float64))
-            first = self._scan_first_row_cache[2]
-            current = self._sim_executor.current_joints()
-        except Exception as exc:  # noqa: BLE001 — 로봇/CSV 미준비
-            return False, f"cannot check the start pose: {exc}"
-        gap = float(np.max(np.abs(current - first)))
-        if gap <= MOVE_PLAN_STALE_TOL_RAD:
-            return True, "at the scan start"
-        return False, (f"robot is {np.rad2deg(gap):.1f} deg from the scan start "
-                       f"- use Plan/Move to Start first")
-
-    def _publish_hint_text(self) -> str:
-        if self._mode == "real":
-            return "* REAL mode - executes the CSV on the live robot."
-        return "* SIM mode - executes the CSV on the Isaac UR20 articulation."
-
     def _build_log(self):
         ui = self._ui
         with ui.CollapsableFrame("Log", height=0):
@@ -875,125 +750,6 @@ class PipelineWindow:
             return m.get_value_as_float()
         raise TypeError(kind)
 
-    def _on_generate(self):
-        if self._gen_runner.running:
-            self._append_log("[generate] already running")
-            return
-
-        # Single input: the viewpoints .h5. Object name + viewpoint count come
-        # from its standard path (data/{object}/viewpoint/{N}/...); the object's
-        # live pose comes from the scene gizmo.
-        h5 = self._h5_path_model.get_value_as_string().strip()
-        if not h5:
-            self._append_log("[generate] pick a viewpoints .h5 first (Browse...).")
-            return
-        if not Path(h5).exists():
-            self._append_log(f"[generate] h5 not found: {h5}")
-            return
-
-        obj, n_vp = self.object.parse_h5_meta(h5)
-        if obj is None:
-            obj = (self._current_object or "").strip()
-            self._append_log(
-                f"[generate] couldn't read object from h5 path; using loaded object '{obj}'.")
-        if n_vp is None:
-            n_vp = 124
-            self._append_log(
-                f"[generate] couldn't read viewpoint count from h5 path; defaulting "
-                f"--num-viewpoints {n_vp} (affects output dir only).")
-        if self._current_object and obj and obj != self._current_object:
-            self._append_log(
-                f"[generate] WARNING: h5 object '{obj}' != loaded scene object "
-                f"'{self._current_object}'. Pose & collision mesh come from the SCENE "
-                "object - load the matching object or pick the matching h5.")
-
-        spacing = 0.01
-
-        # Read the object's live world pose (gizmo-moved) and pass it to the
-        # planner. No silent fallback: if there's no target prim, abort so we
-        # never plan against a stale config pose.
-        pose = self.object.read_world_pose()
-        if pose is None:
-            self._append_log(
-                "[generate] no target object on stage - pick one in the Object "
-                "dropdown and click 'Load Object' first.")
-            return
-        pos_robot, quat_wxyz = pose
-
-        # GLNS solve → collision-aware verification/join. Both stages stream
-        # stdout; verify prints the joined CSV path last for preview/publish capture.
-        hops = max(1, int(self._get_field("glns_hops", int)))
-        max_candidates = max(1, int(self._get_field("glns_max_candidates", int)))
-        ik_pick = self._ik_h5_model.get_value_as_string().strip() or None
-        if ik_pick:
-            if not Path(ik_pick).exists():
-                self._append_log(f"[generate] IK solutions file not found: {ik_pick}")
-                return
-            self._append_log(f"[generate] IK solutions: {ik_pick}")
-        else:
-            self._append_log("[generate] IK solutions: newest saved file matching the Solve IK "
-                             "settings (fresh solve if none)")
-        from common import config as _config
-
-        # 해와 궤적은 한 폴더에 살고 **같은 스탬프**를 나눠 갖는다 — 덮어쓰지 않는다.
-        # solution_<stamp>.h5 와 trajectory_<stamp>.csv 가 짝이라 어느 해에서 나온 궤적인지
-        # 이름만으로 보인다(npz meta 의 source_solution 도 같은 말을 한다).
-        stamp = _config.run_stamp()
-        det_h5 = _config.get_solution_path(obj, n_vp, stamp=stamp)
-        # 공유 IK 후보 옵션(Check and Save IK 와 동일) — 같으면 저장 IK 를 재사용한다.
-        solve = solve_command(
-            object_name=obj, viewpoints_h5=h5, scene=self._scene,
-            object_position=pos_robot, object_quat_wxyz=quat_wxyz, hops=hops,
-            ik=self.ik.options(), ik_batch_size=self.ik.batch(), max_candidates=max_candidates,
-            output_h5=det_h5, ik_solutions=ik_pick, uv=self._uv)
-        # 속도는 solve 가 아니라 verify 가 CSV 에 굽는다 — 여기에만 붙인다.
-        verify = verify_command(
-            result_h5=det_h5, output_dir=det_h5.parent, spacing=spacing, tag=stamp,
-            timing_args=self.speed.cli_args().split(), uv=self._uv)
-        cmd = ["bash", "-c", shell_chain(solve, verify)]
-
-        self._set_busy(self._btn_cancel_gen)
-        self._append_log("[generate] $ " + " ".join(cmd))
-        generated_csv_path: list[str] = []
-
-        def on_line(line: str):
-            self._append_log(line)
-            m = CSV_PATH_RE.search(line)
-            if m:
-                csv = m.group(1)
-                if not Path(csv).is_absolute():
-                    csv = str(PROJECT_ROOT / csv)
-                self._csv_path_model.set_value(csv)
-                generated_csv_path[:] = [csv]
-                self._append_log(f"[generate] captured CSV: {csv}")
-                # Tilt 의 기준 궤적이 아직 비어 있으면 여기서 한 번 채운다. 이미 값이 있으면
-                # 손대지 않는다 — 사용자가 고른 기준을 스캔 한 번에 갈아치우면 안 된다.
-                if not self.tilt.base_csv():
-                    self.tilt.base_csv_model.set_value(csv)
-                    self._append_log(f"[tilt] base trajectory set to the new scan: {csv}")
-
-        def on_exit(rc: int):
-            self._append_log(
-                f"[generate] cancelled" if self._gen_runner.cancelled
-                else f"[generate] exit code = {rc}")
-            self._clear_busy()
-            if rc == 0 and generated_csv_path:
-                csv = generated_csv_path[0]
-                if self._preview.load(csv):
-                    self.preview.update_slider_bounds()
-                    self.preview.refresh_status()
-                    self._append_log(f"[preview] auto-loaded generated CSV: {csv}")
-
-        self._gen_runner.start(cmd, cwd=PROJECT_ROOT, on_line=on_line, on_exit=on_exit)
-
-    def _on_cancel_generate(self):
-        if self._gen_runner.running:
-            self._append_log("[generate] terminating...")
-            self._gen_runner.terminate()
-
-    # ------------------------------------------------------------------
-    # File picker (shared by panels B and C)
-    # ------------------------------------------------------------------
     def _open_file_picker(self, title: str, model, item_label: str, ext: str, start_dir: str,
                           on_selected=None):
         """Open the Omni file picker filtered to `ext`, writing the pick into `model`.
@@ -1051,129 +807,6 @@ class PipelineWindow:
         candidates = [PROJECT_ROOT / "data" / obj / sd for sd in subdirs]
         candidates += [PROJECT_ROOT / "data", PROJECT_ROOT]
         return str(next((p for p in candidates if p.is_dir()), PROJECT_ROOT))
-
-    def _on_browse_ik_h5(self):
-        """Generate 가 쓸 IK 해 파일을 고른다 (data/{object}/ik/{N}/)."""
-        start_dir = self._start_dir_for(self._ik_h5_model, "ik")
-        self._open_file_picker("Select IK solutions .h5", self._ik_h5_model,
-                               "HDF5 (*.h5)", ".h5", start_dir)
-
-    def _on_pick_latest_ik(self):
-        """이 viewpoint 세트의 가장 최근 IK 파일(ik/{N}/<시각>.h5)을 칸에 넣는다.
-
-        디렉터리 규칙은 ik_store 가 소유한다 — 파일로 불러 쓴다(core.glns 패키지를 import
-        하면 cuRobo 가 딸려온다). 물체 pose 가 맞는지는 solve 가 열어서 확인한다.
-        """
-        h5 = self._h5_path_model.get_value_as_string().strip()
-        if not h5:
-            self._append_log("[ik] pick a viewpoints .h5 first")
-            return
-        import importlib.util
-        spec = importlib.util.spec_from_file_location(
-            "ik_store_for_app", PROJECT_ROOT / "scripts" / "core" / "glns" / "ik_store.py")
-        ik_store = importlib.util.module_from_spec(spec)
-        sys.modules["ik_store_for_app"] = ik_store
-        spec.loader.exec_module(ik_store)
-        files = ik_store.list_ik_solutions(h5)
-        if not files:
-            self._append_log(f"[ik] no saved IK in {ik_store.ik_dir_for(h5)} - run Check and Save IK")
-            return
-        self._ik_h5_model.set_value(str(files[0]))
-        self._append_log(f"[ik] latest: {files[0]}")
-
-    def _on_execute(self):
-        # Execute drives the CURRENT robot: SIM applies in-process articulation
-        # targets without ROS; REAL sends FollowJointTrajectory through ROS2.
-        if self._pub_runner.running or self._sim_executor.running:
-            self._append_log("[execute] already running")
-            return
-        csv = self._csv_path_model.get_value_as_string().strip()
-        if not csv or not Path(csv).exists():
-            self._append_log(f"[execute] CSV not found: {csv!r}")
-            return
-
-        # Execution always drives the real Isaac articulation (or the real robot
-        # mirrored into Isaac), never the preview ghost. Hide the ghost even when
-        # preview is paused so two robot poses cannot overlap in the viewport.
-        if self._preview.loaded:
-            self._preview.stop()
-
-        # 스캔을 실행하면 로봇은 확실히 계획의 시작점을 떠난다 — 대기 중이던 이동 계획을
-        # 지금 버려서 Move 버튼이 곧바로 회색이 되게 한다. (판단의 진실원은 여전히
-        # move._pending_ready 다. 이건 눌러봐야 거절당하는 것을 미리 보여줄 뿐이다.)
-        self.move.pending = None
-
-        self._set_busy(self._btn_cancel_pub)
-
-        def on_done(rc: int):
-            self._append_log(f"[execute] exit code = {rc}")
-            self._clear_busy()
-
-        if not self._start_csv_execution(csv, tag="execute", on_done=on_done):
-            self._clear_busy()
-
-    def _start_csv_execution(self, csv: str, *, tag: str,
-                             on_done: Callable[[int], None]) -> bool:
-        """CSV 하나를 현재 대상 로봇에서 실행한다.
-
-        sim → in-process articulation, real → publish.py 를 통한 FollowJointTrajectory.
-        Execute 버튼과 HOME 이동이 공유하므로 `publish.py --csv` 셸 문자열과
-        컨트롤러 활성화가 한 곳에만 존재한다.
-
-        Returns: 시작에 동기적으로 실패하면 False (그때 on_done 은 불리지 않는다).
-        """
-        if self._mode == "sim":
-            return self._sim_executor.start(csv, on_done=on_done)
-
-        # REAL 은 ROS2 trajectory controller 경로. 어느 컨트롤러가 활성인지는 스택의
-        # mode_gate 가 발행된 모드(real/inspection)를 보고 이미 맞춰 두었다.
-        shell_cmd = (
-            "source /opt/ros/jazzy/setup.bash && "
-            f"exec {self._uv} run --no-sync scripts/core/trajectory/publish.py "
-            f"--csv {csv!r} --target controller"
-        )
-        self._append_log(f"[{tag}] target=real robot")
-        self._append_log(f"[{tag}] $ " + shell_cmd)
-        self._pub_runner.start(["bash", "-c", shell_cmd], cwd=PROJECT_ROOT,
-                               on_line=self._append_log, on_exit=on_done)
-        return True
-
-    def _on_cancel_execute(self):
-        # HOME/틸트 진입 이동은 plan -> execute 2단계다. 계획 단계면 그 러너를 멈춘다 —
-        # 사용자에게는 "지금 하고 있는 그 이동"을 멈추는 버튼 하나로 보여야 한다.
-        if self._gen_runner.running:
-            self._append_log("[execute] cancelling the motion plan...")
-            self._gen_runner.terminate()
-            return
-        if self._sim_executor.running:
-            self._sim_executor.cancel()
-            self._clear_busy()
-            return
-        if self._pub_runner.running:
-            self._append_log("[execute] terminating trajectory sender...")
-            self._pub_runner.terminate()
-        if self._mode == "sim":
-            self._append_log("[execute] no Isaac trajectory is running")
-            return
-        # real: the controller already holds the whole trajectory goal and keeps
-        # executing it, so terminating the publisher is not enough — cancel the goal.
-        shell_cmd = (
-            "source /opt/ros/jazzy/setup.bash && "
-            f"timeout 3 ros2 service call /{INSPECTION_CONTROLLER}/follow_joint_trajectory"
-            "/_action/cancel_goal action_msgs/srv/CancelGoal '{}'"
-        )
-        self._append_log(f"[execute] cancelling goals on {INSPECTION_CONTROLLER}")
-        self._ctrl_runner.start(
-            ["bash", "-c", shell_cmd], cwd=PROJECT_ROOT,
-            on_line=self._append_log,
-            on_exit=lambda rc: self._append_log(f"[execute] cancel exit={rc}"))
-
-    # ------------------------------------------------------------------
-    # Per-frame pump
-    # ------------------------------------------------------------------
-    # Execute 게이트 갱신 주기(초). 로봇이 움직이면 버튼이 따라 잠기거나 풀려야 하는데,
-    # current_joints() 가 호출마다 SingleArticulation 을 새로 바인딩해서 매 프레임은 비싸다.
-    EXECUTE_GATE_REFRESH_DT = 0.25
 
     def pump(self, dt: float):
         # 촬영 스텝은 러너 pump 보다 **먼저** 부른다. 계획 서브프로세스의 on_exit(러너 pump 안)가

@@ -203,7 +203,7 @@ class IkPanel:
                     saved = str(PROJECT_ROOT / saved)
                 # 방금 푼 해가 다음 Generate 의 입력이 되는 것이 자연스럽다. 이전 선택은 덮는다 —
                 # 새로 풀었다는 것은 그걸 쓰겠다는 뜻이다.
-                self.w._ik_h5_model.set_value(saved)
+                self.w.generate.ik_h5_model.set_value(saved)
                 self.w._append_log(f"[ik] Generate will use: {saved}")
 
         def on_exit(rc: int):

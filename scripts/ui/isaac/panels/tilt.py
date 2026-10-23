@@ -98,7 +98,7 @@ class TiltPanel:
             self.btn_generate = self.w._lock(ui.Button(
                 "Generate Tilt Motion", clicked_fn=self.on_generate))
             self.btn_cancel = self.w._lock(ui.Button(
-                "Cancel", clicked_fn=self.w._on_cancel_generate))
+                "Cancel", clicked_fn=self.w.generate.on_cancel))
         # 순수 시각화라 긴 작업 중에도 열어 둔다(_lock_view_only). 각도 입력칸은
         # 생성 입력이므로 그대로 잠긴다 — 도는 중에 바꾸면 화면과 실제가 갈린다.
         with ui.HStack(height=28, spacing=6):

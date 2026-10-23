@@ -229,7 +229,7 @@ class MovePanel:
         # 어느 쪽이 실물인지 헷갈린다 (_on_execute 와 같은 처리).
         if self.w._preview.loaded:
             self.w._preview.stop()
-        self.w._set_busy(self.w._btn_cancel_pub)
+        self.w._set_busy(self.w.execute.btn_cancel)
 
         def finished(rc: int):
             # 계획은 한 번 쓰면 끝이다. 이동이 끝난 시점의 자세는 계획의 시작점이 아니므로
@@ -239,7 +239,7 @@ class MovePanel:
             self.w._clear_busy()
 
         self.w._append_log(f"[home] {label}: executing the planned route {pending['csv']}")
-        if not self.w._start_csv_execution(str(pending["csv"]), tag="home",
+        if not self.w.execute.start_csv_execution(str(pending["csv"]), tag="home",
                                          on_done=finished):
             self.w._clear_busy()
 
@@ -348,7 +348,7 @@ class MovePanel:
         # 계획 중에도 Execute 패널의 Cancel 을 살려둔다 — 사용자가 누른 버튼(Plan to Start
         # 등)과 같은 패널이라 어디를 눌러야 멈추는지 찾을 필요가 없다. 어느 러너를 멈출지는
         # _on_cancel_execute 가 단계를 보고 고른다.
-        self.w._set_busy(self.w._btn_cancel_pub)
+        self.w._set_busy(self.w.execute.btn_cancel)
 
         def on_planned(rc: int):
             if self.w._gen_runner.cancelled:
