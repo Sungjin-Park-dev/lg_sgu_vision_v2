@@ -39,7 +39,8 @@ import numpy as np
 SCRIPTS_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS_ROOT))
 
-from common import config, scene_config  # noqa: E402
+from common import config  # noqa: E402
+from common.cli import add_object_pose_arguments, apply_object_pose
 from core import trajectory as PT  # noqa: E402
 
 # 엣지가 하나뿐이라 큰 배치는 낭비다. warmup 버퍼가 배치 슬롯당 ~375MB 라 기본값(24)이면
@@ -72,11 +73,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--to-joints", required=True, type=_joints,
                    help='목표 관절값 "q0,...,q5" [rad]')
     p.add_argument("--object", required=True, help="충돌 세계에 놓을 물체 이름")
-    scene_config.add_cli_argument(p)
-    p.add_argument("--object-position", type=float, nargs=3, metavar=("X", "Y", "Z"),
-                   default=None, help="물체 위치 (robot base_link frame, m)")
-    p.add_argument("--object-quat", type=float, nargs=4, metavar=("W", "X", "Y", "Z"),
-                   default=None, help="물체 회전 쿼터니언")
+    add_object_pose_arguments(p)
     p.add_argument("--output", required=True, type=Path, help="출력 CSV 경로")
     p.add_argument("--spacing", type=float, default=PT.DEFAULT_SPACING_M,
                    help=f"resample 간격 (기본 {PT.DEFAULT_SPACING_M})")
@@ -101,13 +98,7 @@ def main() -> int:
 
     # 물체 배치: 기본값 → CLI override. build_collision_world 가 호출 시점에 읽으므로
     # 여기서 config 를 덮어쓰면 그대로 반영된다(pipeline.py / solve.py 와 같은 관례).
-    # 씬을 먼저 반영한다 — 물체 배치(object_placements)가 이제 씬 소유다.
-    scene_config.apply_cli(args, config)
-    config.apply_object_placement(args.object)
-    if args.object_position is not None:
-        config.TARGET_OBJECT["position"] = np.array(args.object_position, dtype=np.float64)
-    if args.object_quat is not None:
-        config.TARGET_OBJECT["rotation"] = np.array(args.object_quat, dtype=np.float64)
+    apply_object_pose(args, config, log=lambda *_: None)
     print(f"  placement pos={np.round(config.TARGET_OBJECT['position'], 3).tolist()} "
           f"quat={np.round(config.TARGET_OBJECT['rotation'], 4).tolist()}")
     # 충돌 게이트가 시간을 매기기 전에만 반영되면 된다. 여기가 그 앞이다.

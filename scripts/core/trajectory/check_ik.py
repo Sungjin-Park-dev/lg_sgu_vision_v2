@@ -54,7 +54,8 @@ from core.glns.ik_store import (  # noqa: E402
     save_ik_solutions,
 )
 from core.viewpoint import load_viewpoints_hdf5  # noqa: E402
-from common import config, scene_config  # noqa: E402
+from common import config  # noqa: E402
+from common.cli import add_ik_candidate_arguments, add_object_pose_arguments, apply_object_pose, validate_ik_candidate_args  # noqa: E402
 
 
 def _parse_args() -> argparse.Namespace:
@@ -71,76 +72,22 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--save-ik", type=str, default=None,
                         help="HDF5 path for the saved IK candidates (default: derived from "
                              "the viewpoints path + augmentation/dedup options)")
-    parser.add_argument("--num-seeds", type=int, default=NUM_IK_SEEDS,
-                        help=f"IK seeds per viewpoint (default: {NUM_IK_SEEDS})")
-    parser.add_argument("--batch-size", type=int, default=IK_BATCH_SIZE,
-                        help=f"IK batch size (default: {IK_BATCH_SIZE})")
-    parser.add_argument("--ik-seed", type=int, default=IK_RANDOM_SEED,
-                        help=f"Deterministic cuRobo IK seed (default: {IK_RANDOM_SEED})")
-    # Augmentation (matches glns/solve.py) — off by default (nominal only).
-    parser.add_argument("--roll-augment", action="store_true",
-                        help="add optical-axis roll IK pose variants")
-    parser.add_argument("--roll-step-deg", type=float, default=30.0,
-                        help="[--roll-augment] roll sweep step deg (default: 30 → 11 poses)")
-    parser.add_argument("--tilt-augment", action="store_true",
-                        help="add off-normal tilt IK pose variants")
-    parser.add_argument("--tilt-angles-deg", type=float, nargs="+", default=[5.0, 10.0],
-                        help="[--tilt-augment] tilt magnitudes (default: 5 10)")
-    parser.add_argument("--tilt-azimuths", type=int, default=8,
-                        help="[--tilt-augment] evenly spaced tilt azimuths (default: 8)")
-    # 첫 값이 음수일 수 있으니 호출자는 --base-ref=<v> (등호) 로 넘긴다.
-    parser.add_argument("--base-ref", "--base-section-ref", dest="base_ref", type=float, default=None,
-                        help="현재 base(shoulder_pan) 관절값 [rad]. 주면 모든 IK 해의 base 를 이 값에 "
-                             "가장 가까운 2π 등가로 다시 표현해 센다(저장 파일은 정규화된 원본)")
-    parser.add_argument("--front-reach-deg", type=float, default=None,
-                        help="주면 base 가 그 지점 방향에서 이 각도 안을 보는 IK 해만 도달 가능으로 "
-                             "센다(팔을 베이스 위로 넘겨 반대쪽에서 닿는 분기 제외). 보통 90")
-    # Dedup — on by default, matching glns/solve.py.
-    parser.add_argument("--no-dedup", dest="dedup", action="store_false",
-                        help="keep all IK solutions instead of removing near-duplicates")
-    parser.set_defaults(dedup=True)
-    parser.add_argument("--dedup-rad", type=float, default=CANDIDATE_DEDUP_RAD,
-                        help=f"[dedup] L-inf joint threshold rad (default: {CANDIDATE_DEDUP_RAD})")
-    scene_config.add_cli_argument(parser)
-    parser.add_argument("--object-position", type=float, nargs=3, default=None,
-                        metavar=("X", "Y", "Z"),
-                        help="Override target object position in robot-base frame (meters)")
-    parser.add_argument("--object-quat", type=float, nargs=4, default=None,
-                        metavar=("W", "X", "Y", "Z"),
-                        help="Override target object orientation quaternion (w x y z)")
+    add_ik_candidate_arguments(parser, batch_flag="--batch-size", num_seeds_default=NUM_IK_SEEDS,
+                               batch_default=IK_BATCH_SIZE, ik_seed_default=IK_RANDOM_SEED,
+                               dedup_rad_default=CANDIDATE_DEDUP_RAD)
+    add_object_pose_arguments(parser)
     args = parser.parse_args()
 
-    if args.num_seeds <= 0:
-        parser.error("--num-seeds must be > 0")
-    if args.batch_size <= 0:
-        parser.error("--batch-size must be > 0")
-    if not 0.0 < args.roll_step_deg <= 180.0:
-        parser.error("--roll-step-deg must be in (0, 180]")
-    if args.tilt_azimuths < 1:
-        parser.error("--tilt-azimuths must be >= 1")
-    if any(a <= 0.0 or a > 45.0 for a in args.tilt_angles_deg):
-        parser.error("--tilt-angles-deg values must be in (0, 45]")
-    if args.dedup and args.dedup_rad <= 0.0:
-        parser.error("--dedup-rad must be > 0")
     if args.viewpoints is None and args.num_viewpoints is None:
         parser.error("Either --viewpoints or --num-viewpoints is required")
+    validate_ik_candidate_args(parser, args, batch_attr="batch_size")
     return args
 
 
 def main() -> None:
     args = _parse_args()
 
-    # 씬을 먼저 반영한다 — 물체 배치(object_placements)가 이제 씬 소유다.
-    scene_config.apply_cli(args, config)
-    if config.apply_object_placement(args.object):
-        print(f"  Per-object placement '{args.object}': pos={config.TARGET_OBJECT['position']}, "
-              f"quat={config.TARGET_OBJECT['rotation']}")
-    if args.object_position is not None:
-        config.TARGET_OBJECT["position"] = np.array(args.object_position, dtype=np.float64)
-        print(f"  Object position override (robot frame): {args.object_position}")
-    if args.object_quat is not None:
-        config.TARGET_OBJECT["rotation"] = np.array(args.object_quat, dtype=np.float64)
-        print(f"  Object rotation override (w,x,y,z): {args.object_quat}")
+    apply_object_pose(args, config)
 
     h5_path = (
         Path(args.viewpoints)

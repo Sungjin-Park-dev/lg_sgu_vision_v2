@@ -3,8 +3,13 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
 
-from core.realscan.capture import UrdfFK
+import numpy as np
+
+from core.realscan.capture import UrdfFK, transform
 
 
 JOINT_NAMES = tuple(f"joint{i}" for i in range(1, 7))
@@ -78,3 +83,42 @@ class PassivePiper:
         self.stop_event.set()
         self.thread.join(timeout=2)
         self.arm.disconnect()
+
+
+# ── CLI 공용: 장비 설정 + 보정 파일 + FK 를 한 번에 ─────────────────────────────────
+_ROOT = Path(__file__).resolve().parents[3]
+
+
+@dataclass
+class PiperRig:
+    """workcell/scans/*.yaml(cfg) + workcell/calibration/*.yaml(cal, 없을 수 있음) + URDF FK.
+
+    네 CLI(calib_poses·board_check·pose_tour·scan_poses)가 같은 세 줄을 반복하던 것. 변환은 보정 파일의
+    키 이름 그대로 property 로 꺼낸다 — 어느 변환이 있는지가 코드에 보이게."""
+
+    cfg: dict
+    cal: Optional[dict]
+    fk: "PiperFK"
+
+    def _T(self, key: str) -> np.ndarray:
+        if self.cal is None:
+            raise ValueError(f"보정 파일이 없어 {key} 를 쓸 수 없습니다 (--calibration)")
+        return transform(self.cal[key])
+
+    @property
+    def tool_T_color(self) -> np.ndarray: return self._T("tool_T_color")
+
+    @property
+    def tool_T_depth(self) -> np.ndarray: return self._T("tool_T_depth")
+
+    @property
+    def base_T_board(self) -> np.ndarray: return self._T("base_T_board")
+
+
+def load_rig(config_path, calibration_path=None) -> PiperRig:
+    """cfg 의 urdf 는 리포 루트 기준 상대경로다."""
+    import yaml
+    cfg = yaml.safe_load(Path(config_path).read_text())
+    cal = yaml.safe_load(Path(calibration_path).read_text()) if calibration_path else None
+    fk = PiperFK(_ROOT / cfg["urdf"], cfg["base_frame"], cfg["tool_frame"])
+    return PiperRig(cfg, cal, fk)

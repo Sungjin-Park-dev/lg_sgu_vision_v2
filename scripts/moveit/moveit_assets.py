@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import re
+import sys
 
 import yaml
 
@@ -25,7 +26,6 @@ WORLD_GEOMETRY_NAME = 'world_collision_model'
 
 
 def _load_module(path: str, name: str):
-    import sys
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module        # dataclass 등이 sys.modules 에서 모듈을 찾는다 — 먼저 등록
@@ -50,10 +50,10 @@ INITIAL_POSITIONS_FILE = '/tmp/ur20_initial_positions.yaml'   # 래퍼 xacro 의
 # 관절 순서와 한계 파일은 Inspection 시간매김과 **같은 모듈**에서 온다(common/joint_limits.py).
 # MoveIt 이 이 파일을 robot_description_planning 으로 읽으면 RViz 의 velocity/acceleration
 # scaling 과 앱 Motion Speed 의 transit 배율이 같은 한계에 곱해진다.
-_joint_limits = _load_module(os.path.join(PROJECT_SCRIPTS, 'common', 'joint_limits.py'),
-                             'common_joint_limits')
-UR_JOINT_ORDER = _joint_limits.UR_JOINT_ORDER
-JOINT_LIMITS_YAML = str(_joint_limits.JOINT_LIMITS_YAML)
+if PROJECT_SCRIPTS not in sys.path:          # launch 컨텍스트에는 scripts/ 가 없다 — 가벼운 모듈만 정상 import 한다
+    sys.path.insert(0, PROJECT_SCRIPTS)
+from common.joint_limits import JOINT_LIMITS_YAML as _JOINT_LIMITS_YAML, UR_JOINT_ORDER  # noqa: E402
+JOINT_LIMITS_YAML = str(_JOINT_LIMITS_YAML)
 
 
 def require_ros_org_ur_driver() -> str:
@@ -171,6 +171,5 @@ def build_collision_scene(scene_name: str, output_file: str) -> str:
     """
     if not scene_name:
         return ''
-    builder = os.path.join(PROJECT_SCRIPTS, 'setup', 'build_moveit_scene.py')
-    return _load_module(builder, 'build_moveit_scene').write_scene_file(
-        scene_name, output_file)
+    from setup.build_moveit_scene import write_scene_file   # common.config 를 끌어온다 — 필요할 때만
+    return write_scene_file(scene_name, output_file)

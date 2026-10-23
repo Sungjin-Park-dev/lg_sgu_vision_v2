@@ -44,7 +44,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from core.realscan.calib_poses import FastFK, LIMIT_MARGIN_DEG, solve_ik, wrist_reach  # noqa: E402
 from core.realscan.capture import transform  # noqa: E402
-from core.realscan.piper import PiperFK  # noqa: E402
+from core.realscan.piper import load_rig  # noqa: E402
 
 FINGER_RANGE_M = (0.03, 0.13)      # 카메라 앞 이 거리 안 depth 점 = 손가락 (물체는 그보다 멀다)
 FINGER_MASK_DILATE_PX = 25
@@ -303,12 +303,12 @@ def main():
         args.raise_deg = [0, 5, 10] if args.view else [-10, 0, 8, 15, 20]
 
     import yaml
-    cfg = yaml.safe_load(Path(args.config).read_text())
-    cal = yaml.safe_load(Path(args.calibration).read_text())
-    ffk = FastFK(PiperFK(ROOT / cfg["urdf"], cfg["base_frame"], cfg["tool_frame"]))
+    rig = load_rig(args.config, args.calibration)
+    cfg, cal = rig.cfg, rig.cal
+    ffk = FastFK(rig.fk)
     lo = ffk.lower + np.radians(LIMIT_MARGIN_DEG)
     hi = ffk.upper - np.radians(LIMIT_MARGIN_DEG)
-    tool_T_depth = transform(cal["tool_T_depth"])
+    tool_T_depth = rig.tool_T_depth
     color = cal["identity"]["color"]
     size = (int(color["width"]), int(color["height"]))
     base_T_world = load_work_frame(args.work_frame)

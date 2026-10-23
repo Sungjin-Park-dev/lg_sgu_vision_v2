@@ -25,7 +25,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS_ROOT = PROJECT_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_ROOT))
 
-from common import config, scene_config  # noqa: E402
+from common import config  # noqa: E402
+from common.cli import add_ik_candidate_arguments, add_object_pose_arguments, apply_object_pose, validate_ik_candidate_args  # noqa: E402
 from core import trajectory as PT  # noqa: E402
 from core.glns.candidates import (  # noqa: E402
     _build_pose_variants,
@@ -88,12 +89,6 @@ def _parse_args() -> argparse.Namespace:
                         help="Source viewpoints HDF5 containing viewpoints/adjacency")
     parser.add_argument("--output", type=Path, default=None,
                         help="GLNS 해 HDF5 (기본: data/{object}/trajectory/{N}/solution.h5)")
-    parser.add_argument("--num-seeds", type=int, default=PT.NUM_IK_SEEDS,
-                        help=f"IK seeds per viewpoint (default: {PT.NUM_IK_SEEDS})")
-    parser.add_argument("--ik-batch-size", type=int, default=PT.IK_BATCH_SIZE,
-                        help=f"IK GPU batch size (default: {PT.IK_BATCH_SIZE})")
-    parser.add_argument("--ik-seed", type=int, default=PT.IK_RANDOM_SEED,
-                        help=f"Deterministic cuRobo IK seed (default: {PT.IK_RANDOM_SEED})")
     parser.add_argument("--reconfig-threshold-deg", type=float,
                         default=PT.RECONFIG_THRESHOLD_DEG,
                         help=f"L-inf reconfiguration threshold (default: {PT.RECONFIG_THRESHOLD_DEG})")
@@ -107,29 +102,6 @@ def _parse_args() -> argparse.Namespace:
                         metavar=("PAN", "LIFT", "ELBOW", "W1", "W2", "W3"),
                         help="per-joint L2 동점-깨기 가중치 "
                              f"(default 차등 {list(DEFAULT_JOINT_WEIGHTS)})")
-    parser.add_argument("--roll-augment", action="store_true",
-                        help="add nonzero optical-axis roll IK pose variants")
-    parser.add_argument("--roll-step-deg", type=float, default=30.0,
-                        help="[--roll-augment] nonzero roll sweep 간격 deg (default: 30 → 11 poses)")
-    parser.add_argument("--tilt-augment", action="store_true",
-                        help="nominal camera XY axes around off-normal tilt IK poses")
-    parser.add_argument("--tilt-angles-deg", type=float, nargs="+", default=[5.0, 10.0],
-                        help="[--tilt-augment] tilt magnitudes (default: 5 10)")
-    parser.add_argument("--tilt-azimuths", type=int, default=8,
-                        help="[--tilt-augment] evenly spaced nominal-XY tilt axes (default: 8)")
-    parser.add_argument("--no-dedup", dest="dedup", action="store_false",
-                        help="IK 후보 near-duplicate 제거를 끈다(전부 후보로 남긴다)")
-    parser.set_defaults(dedup=True)
-    parser.add_argument("--dedup-rad", type=float, default=PT.CANDIDATE_DEDUP_RAD,
-                        help=f"[dedup] L∞ 관절 임계 rad (default: {PT.CANDIDATE_DEDUP_RAD})")
-    # 첫 값이 음수일 수 있으니 호출자는 --base-ref=<v> (등호) 로 넘긴다.
-    parser.add_argument("--base-ref", "--base-section-ref", dest="base_ref", type=float, default=None,
-                        help="현재 base(shoulder_pan) 관절값 [rad]. 주면 모든 IK 후보의 base 를 이 값에 "
-                             "가장 가까운 2π 등가로 다시 표현하고, base 를 비주기 관절로 다뤄 그 표현 "
-                             "안에서만 푼다")
-    parser.add_argument("--front-reach-deg", type=float, default=None,
-                        help="주면 base 가 그 지점 방향에서 이 각도 안을 보는 IK 후보만 쓴다(팔을 "
-                             "베이스 위로 넘겨 반대쪽에서 닿는 분기 제외). 보통 90")
     parser.add_argument("--ik-solutions", type=Path, default=None,
                         help="이 저장 IK 파일(ik/{N}/<시각>.h5)을 쓴다. 증강·dedup·seed 옵션은 파일 것을 "
                              "따르고, 물체 pose·작업거리가 지금과 다르면 멈춘다. 없으면 설정이 맞는 최신 "
@@ -152,27 +124,19 @@ def _parse_args() -> argparse.Namespace:
                         help="Refuse a component whose dense Int64 matrix exceeds this size")
     parser.add_argument("--keep-glns-files", action="store_true",
                         help="Keep generated .gtsp and GLNS tour files beside the result")
-    scene_config.add_cli_argument(parser)
-    parser.add_argument("--object-position", type=float, nargs=3, default=None,
-                        metavar=("X", "Y", "Z"))
-    parser.add_argument("--object-quat", type=float, nargs=4, default=None,
-                        metavar=("W", "X", "Y", "Z"))
+    add_ik_candidate_arguments(parser, batch_flag="--ik-batch-size", num_seeds_default=PT.NUM_IK_SEEDS,
+                               batch_default=PT.IK_BATCH_SIZE, ik_seed_default=PT.IK_RANDOM_SEED,
+                               dedup_rad_default=PT.CANDIDATE_DEDUP_RAD)
+    add_object_pose_arguments(parser)
     args = parser.parse_args()
 
+    validate_ik_candidate_args(parser, args, batch_attr="ik_batch_size")
     if args.viewpoints is None and args.num_viewpoints is None:
         parser.error("Either --viewpoints or --num-viewpoints is required")
-    if args.num_seeds <= 0 or args.ik_batch_size <= 0:
-        parser.error("--num-seeds and --ik-batch-size must be > 0")
-    if args.ik_seed < 0:
-        parser.error("--ik-seed must be >= 0")
     if args.reconfig_threshold_deg <= 0.0:
         parser.error("--reconfig-threshold-deg must be > 0")
-    if not 0.0 < args.roll_step_deg <= 180.0:
-        parser.error("--roll-step-deg must be in (0, 180]")
-    if any(a <= 0.0 or a > 45.0 for a in args.tilt_angles_deg):
-        parser.error("--tilt-angles-deg values must be in (0, 45]")
-    if args.tilt_azimuths < 1 or args.max_candidates_per_viewpoint < 1:
-        parser.error("--tilt-azimuths and --max-candidates-per-viewpoint must be positive")
+    if args.max_candidates_per_viewpoint < 1:
+        parser.error("--max-candidates-per-viewpoint must be positive")
     if args.glns_timeout <= 0 or args.feasibility_timeout <= 0.0:
         parser.error("solver timeouts must be > 0")
     if args.max_matrix_mib <= 0.0 or args.matrix_target_mib <= 0.0:
@@ -277,15 +241,7 @@ def _path_reconfig_fields(selected, threshold_rad, base_idx_arr, wrist_idx_arr) 
 
 def main() -> int:
     args = _parse_args()
-    # 씬을 먼저 반영한다 — 물체 배치(object_placements)가 이제 씬 소유다.
-    scene_config.apply_cli(args, config)
-    if config.apply_object_placement(args.object):
-        print(f"  Per-object placement: pos={config.TARGET_OBJECT['position']}, "
-              f"quat={config.TARGET_OBJECT['rotation']}")
-    if args.object_position is not None:
-        config.TARGET_OBJECT["position"] = np.asarray(args.object_position, dtype=np.float64)
-    if args.object_quat is not None:
-        config.TARGET_OBJECT["rotation"] = np.asarray(args.object_quat, dtype=np.float64)
+    apply_object_pose(args, config)
 
     # Resolve the joint-differentiated reconfiguration cost. --uniform-reconfig
     # collapses both tiers into a single 6-DoF binary with even L2 weights (the

@@ -174,119 +174,8 @@ class ScanUI:
             client.camera.look_at = tuple(apply(world_T_base, viewer["look_at"]))
             client.camera.up_direction = (0, 0, 1)
 
-        g = self.server.gui
-        # 패널에는 "지금 누를 것과 그 결과"만 둔다 — 설명은 각 칸의 hint(마우스를 올리면 뜬다)로, 표시 토글은
-        # 맨 아래 '표시' 폴더로 모은다. 버튼·체크박스 이름은 docs/workflows/piper-real-scan.md 가 인용하므로 그대로 둔다.
-        g.add_markdown(f"# {cfg['label']} {'가상 ' if self.sim else ''}스캔")
-        if args.demo:
-            g.add_markdown("**데모 데이터** — 로봇·카메라 연결 없음")
-        if getattr(args, "allow_robot_control", False):
-            g.add_markdown("**자동 순회 허용** — 팔은 드라이버·MoveIt 이 움직이고, 이 앱은 정지 확인 후 찍기만 한다")
-        if self.sim:
-            g.add_markdown("**가상** — 카메라 기하만(물리·충돌 없음)")
-        self.status = g.add_markdown("연결 확인 중")
-        self.operation = g.add_markdown("" if self.loaded else self.log_text)   # 결과 보기엔 할 조작이 없다
-        with g.add_folder("카메라 미리보기", expand_by_default=True):
-            self.rgb_preview = g.add_markdown("RGB 대기 중", image_root=ROOT)
-            self.depth_preview = g.add_markdown("depth 대기 중", image_root=ROOT)
-            self.camera_status = g.add_markdown("카메라 위치 대기 중")
-        limits = cfg["calibration_validation"]
-        calibrated = not self.sim and not args.demo and self.calibration_path.exists()
-        # 보정은 장착을 바꿀 때만 한다 — 저장된 보정이 있거나 결과 보기면 접어 둔다
-        with g.add_folder("1. 카메라 장착 보정", expand_by_default=not (calibrated or self.loaded)):
-            self.board_button = g.add_button("보정 보드 SVG 받기", hint="6×5칸 20 mm ChArUco — 배율 100% 로 인쇄해 움직이지 않게 고정")
-            self.cal_capture = g.add_button("보정 자세 기록", hint="보드가 보이게 팔을 멈추고 누른다 — 서로 다른 자세 15개 이상")
-            self.cal_solve = g.add_button("15개 이상으로 보정 계산")
-            self.hold_capture = g.add_button("별도 RGB·depth 검증 자세 기록",
-                                             hint="계산 뒤 새 자세 3개 — 보드를 계속 보여 RGB 평면과 depth 를 함께 확인")
-            self.cal_accept = g.add_button("검증 후 보정 저장", hint=f"보정·별도 검증 허용 편차 {limits['max_translation_mm']:g} mm / "
-                                                                f"{limits['max_rotation_deg']:g}°")
-            self.cal_status = g.add_markdown("보정값 없음")
-            self.board_status = g.add_markdown("")
-            self.depth_status = g.add_markdown("")
-            with g.add_folder("자세 제외/복구", expand_by_default=False):
-                self.sample_number = g.add_number("제외/복구할 자세 번호", initial_value=1, min=1, step=1)
-                self.toggle_sample = g.add_button("선택 자세 제외/복구 (원본 유지)")
-            if self.sim:
-                self.sim_depth_bias = g.add_number("가상 depth 거리 오차 [mm]",
-                    initial_value=source.depth_bias_m*1000, min=-30., max=30., step=1.)
-                self.sim_depth_bias.on_update(lambda _: setattr(
-                    self.source, "depth_bias_m", float(self.sim_depth_bias.value)/1000))
-        with g.add_folder("2. 물체 촬영", expand_by_default=True):
-            self.object_name = g.add_text("물체 이름", initial_value=args.object)
-            self.new_scan_button = g.add_button("새 촬영 시작 (기존 결과 유지)", hint="이전 run 은 그대로 두고 새 폴더에 찍는다")
-            self.board_frame_button = g.add_button(
-                "보드로 작업 좌표 설정 (촬영 전)",
-                hint="스캔 보드가 다 보이게 팔을 멈추고 누른다. 원점 = 보드 중심, x 긴 변, z 위(보드 윗면 0). "
-                     "ROI·제외 영역은 이 좌표 — 보드·로봇 베이스를 옮기면 다시 누른다")
-            self.frame_status = g.add_markdown(self._frame_text())
-            self.track_board = g.add_checkbox(
-                "보드 추적: 매 장 보드로 카메라 위치 재기", initial_value=False,
-                hint=f"물체를 보드 가운데에 두고 매 장 코너 {TRACK_MIN_CORNERS}개 이상 보이게 — 팔 FK·손목 보정·클램프 "
-                     "오차가 복원에 들어가지 않는다. 보드 작업 좌표에서만 켤 수 있다")
-            self.roi = g.add_vector3("ROI 중심 [m]", initial_value=tuple(cfg["roi_center"]), step=0.005,
-                                     hint="물체를 감싸는 구 — 밖의 depth 는 버린다. 3D 화면의 화살표로도 옮긴다")
-            self.radius = g.add_number("ROI 반경 [m]", initial_value=cfg["roi_radius"], min=0.005,
-                                       max=0.5, step=0.005)
-            self.roi_centre_button = g.add_button("화면 중앙 물체에 ROI 놓기", hint="카메라 화면 한가운데 depth 에 ROI 중심을 놓는다")
-            with g.add_folder("제외 영역 (테이블·받침대)", expand_by_default=False):
-                self.table_enabled = g.add_checkbox("테이블 제외 (높이 확인 후)", initial_value=False,
-                                                    hint="이 높이 아래 depth 를 버린다 — 보드면·테이블")
-                self.table_z = g.add_number("바닥 제외 높이 z [m]", initial_value=0.0, step=0.001)
-                self.support_enabled = g.add_checkbox("추가 영역 제외 (받침대·잡음)", initial_value=False,
-                                                      hint="이 상자 안 depth 를 버린다 — 받침대 등")
-                self.support_pos = g.add_vector3("제외 영역 중심 [m]", initial_value=(0.25, 0.0, 0.025), step=0.005)
-                self.support_dims = g.add_vector3("제외 영역 크기 [m]", initial_value=(0.10, 0.10, 0.05),
-                                                  min=(0.001, 0.001, 0.001), step=0.005)
-            self.capture_button = g.add_button("정지한 자세 촬영",
-                                               hint="팔이 멈춘 뒤 누른다 — 자동 순회(pose_tour --capture)는 이 버튼과 같은 촬영을 부른다")
-            self.capture_status = g.add_markdown("0장")
-        with g.add_folder("3. 복원", expand_by_default=True):
-            self.voxel = g.add_number("TSDF voxel [mm]", initial_value=1.0, min=0.2, max=5.0, step=0.2,
-                                      hint="작을수록 세밀하지만 잡음도 그대로 남는다 — 보통 1–2 mm")
-            self.icp = g.add_checkbox("ICP 자세 보정", initial_value=False,
-                                      hint="장 사이 어긋남을 형상으로 맞춘다 — 보드 추적이면 보통 끈다")
-            self.recon_button = g.add_button("촬영 프레임으로 복원", hint="PLY·OBJ 를 작업 좌표로 저장한다 — 원본 프레임은 그대로")
-            self.recon_status = g.add_markdown("")
-        with g.add_folder("표시", expand_by_default=False):
-            self.show_live = g.add_checkbox("현재 카메라 점군 보기", initial_value=True,
-                                            hint="카메라 RGB 색으로 칠한 실시간 depth 점 — 표시 전용")
-            self.show_camera = g.add_checkbox("현재 카메라 위치·촬영 방향 보기", initial_value=True,
-                                              hint="주황: 현재 카메라 / 파랑: 저장된 촬영 시점")
-            self.camera_style = g.add_dropdown("카메라 아이콘", options=tuple(CAMERA_STYLES),
-                                               initial_value=DEFAULT_CAMERA_STYLE)
-            self.show_clouds = g.add_checkbox("촬영 점군 보기", initial_value=True)
-            self.show_calibration = g.add_checkbox("보드 겹침·depth 검증 3D 보기", initial_value=True,
-                                                   hint="보정 계산 후 학습 보드(파랑)·검증 보드(초록)·기준 보드(노랑)")
-        self.roi_handle = self.server.scene.add_transform_controls("/roi_gizmo", scale=0.07,
-                                                                   position=tuple(self.roi.value),
-                                                                   disable_rotations=True)
-        self.roi.on_update(lambda _: self._roi_changed())
-        self.radius.on_update(lambda _: self._draw_roi())
+        self._build_gui()
 
-        @self.roi_handle.on_update
-        def moved(_):
-            if not self._roi_busy:
-                self.roi.value = tuple(self.roi_handle.position)
-
-        self.board_button.on_click(lambda e: e.client.send_file_download("piper_charuco_20mm.svg",
-                                                                         self.board.svg().encode()))
-        self.cal_capture.on_click(lambda _: self._action(self._cal_capture))
-        self.cal_solve.on_click(lambda _: self._action(self._cal_solve))
-        self.hold_capture.on_click(lambda _: self._action(lambda: self._cal_capture(holdout=True)))
-        self.cal_accept.on_click(lambda _: self._action(self._cal_accept))
-        self.toggle_sample.on_click(lambda _: self._action(self._toggle_sample))
-        self.capture_button.on_click(lambda _: self._action(self.capture))
-        self.new_scan_button.on_click(lambda _: self._action(self._new_scan))
-        self.board_frame_button.on_click(lambda _: self._action(self._set_board_frame))
-        self.roi_centre_button.on_click(lambda _: self._action(self._centre_roi))
-        self.recon_button.on_click(lambda _: self._action(self._start_reconstruction))
-        self.show_clouds.on_update(lambda _: self._cloud_visibility())
-        self.show_live.on_update(lambda _: self._live_visibility())
-        self.show_camera.on_update(lambda _: self._camera_visibility())
-        self.camera_style.on_update(lambda _: self._camera_style_changed())
-        self.show_calibration.on_update(lambda _: self._cal_visibility())
-        self._draw_roi()
         if self.loaded:
             plan = storage.load_plan(self.loaded)
             self._world_from(plan.meta)
@@ -331,6 +220,149 @@ class ScanUI:
             self.capture_service = source.node.create_service(Trigger, CAPTURE_SERVICE, self._remote_capture,
                                                               callback_group=source.service_group)
         self._controls(False)
+
+    def _build_gui(self) -> None:
+        """패널 전체. 폴더 순서가 곧 작업 순서(미리보기 → 1 보정 → 2 촬영 → 3 복원 → 표시)."""
+        args, cfg = self.args, self.cfg
+        g = self.server.gui
+        # 패널에는 "지금 누를 것과 그 결과"만 둔다 — 설명은 각 칸의 hint(마우스를 올리면 뜬다)로, 표시 토글은
+        # 맨 아래 '표시' 폴더로 모은다. 버튼·체크박스 이름은 docs/workflows/piper-real-scan.md 가 인용하므로 그대로 둔다.
+        g.add_markdown(f"# {cfg['label']} {'가상 ' if self.sim else ''}스캔")
+        if args.demo:
+            g.add_markdown("**데모 데이터** — 로봇·카메라 연결 없음")
+        if getattr(args, "allow_robot_control", False):
+            g.add_markdown("**자동 순회 허용** — 팔은 드라이버·MoveIt 이 움직이고, 이 앱은 정지 확인 후 찍기만 한다")
+        if self.sim:
+            g.add_markdown("**가상** — 카메라 기하만(물리·충돌 없음)")
+        self.status = g.add_markdown("연결 확인 중")
+        self.operation = g.add_markdown("" if self.loaded else self.log_text)   # 결과 보기엔 할 조작이 없다
+        self._build_preview_folder(g)
+        self._build_calibration_folder(g)
+        self._build_capture_folder(g)
+        self._build_recon_folder(g)
+        self._build_display_folder(g)
+        self._wire_widgets()
+
+    def _build_preview_folder(self, g) -> None:
+        """카메라 미리보기 — RGB·depth 이미지와 현재 카메라 위치 한 줄."""
+        with g.add_folder("카메라 미리보기", expand_by_default=True):
+            self.rgb_preview = g.add_markdown("RGB 대기 중", image_root=ROOT)
+            self.depth_preview = g.add_markdown("depth 대기 중", image_root=ROOT)
+            self.camera_status = g.add_markdown("카메라 위치 대기 중")
+
+    def _build_calibration_folder(self, g) -> None:
+        """1. 카메라 장착 보정 — 기록·계산·별도 검증·저장(+ 자세 제외/복구). 저장된 보정이 있으면 접힌 채 시작."""
+        args, cfg, source = self.args, self.cfg, self.source
+        limits = cfg["calibration_validation"]
+        calibrated = not self.sim and not args.demo and self.calibration_path.exists()
+        # 보정은 장착을 바꿀 때만 한다 — 저장된 보정이 있거나 결과 보기면 접어 둔다
+        with g.add_folder("1. 카메라 장착 보정", expand_by_default=not (calibrated or self.loaded)):
+            self.board_button = g.add_button("보정 보드 SVG 받기", hint="6×5칸 20 mm ChArUco — 배율 100% 로 인쇄해 움직이지 않게 고정")
+            self.cal_capture = g.add_button("보정 자세 기록", hint="보드가 보이게 팔을 멈추고 누른다 — 서로 다른 자세 15개 이상")
+            self.cal_solve = g.add_button("15개 이상으로 보정 계산")
+            self.hold_capture = g.add_button("별도 RGB·depth 검증 자세 기록",
+                                             hint="계산 뒤 새 자세 3개 — 보드를 계속 보여 RGB 평면과 depth 를 함께 확인")
+            self.cal_accept = g.add_button("검증 후 보정 저장", hint=f"보정·별도 검증 허용 편차 {limits['max_translation_mm']:g} mm / "
+                                                                f"{limits['max_rotation_deg']:g}°")
+            self.cal_status = g.add_markdown("보정값 없음")
+            self.board_status = g.add_markdown("")
+            self.depth_status = g.add_markdown("")
+            with g.add_folder("자세 제외/복구", expand_by_default=False):
+                self.sample_number = g.add_number("제외/복구할 자세 번호", initial_value=1, min=1, step=1)
+                self.toggle_sample = g.add_button("선택 자세 제외/복구 (원본 유지)")
+            if self.sim:
+                self.sim_depth_bias = g.add_number("가상 depth 거리 오차 [mm]",
+                    initial_value=source.depth_bias_m*1000, min=-30., max=30., step=1.)
+                self.sim_depth_bias.on_update(lambda _: setattr(
+                    self.source, "depth_bias_m", float(self.sim_depth_bias.value)/1000))
+
+    def _build_capture_folder(self, g) -> None:
+        """2. 물체 촬영 — 물체 이름·새 run·작업 좌표·보드 추적·ROI·제외 영역·촬영."""
+        args, cfg = self.args, self.cfg
+        with g.add_folder("2. 물체 촬영", expand_by_default=True):
+            self.object_name = g.add_text("물체 이름", initial_value=args.object)
+            self.new_scan_button = g.add_button("새 촬영 시작 (기존 결과 유지)", hint="이전 run 은 그대로 두고 새 폴더에 찍는다")
+            self.board_frame_button = g.add_button(
+                "보드로 작업 좌표 설정 (촬영 전)",
+                hint="스캔 보드가 다 보이게 팔을 멈추고 누른다. 원점 = 보드 중심, x 긴 변, z 위(보드 윗면 0). "
+                     "ROI·제외 영역은 이 좌표 — 보드·로봇 베이스를 옮기면 다시 누른다")
+            self.frame_status = g.add_markdown(self._frame_text())
+            self.track_board = g.add_checkbox(
+                "보드 추적: 매 장 보드로 카메라 위치 재기", initial_value=False,
+                hint=f"물체를 보드 가운데에 두고 매 장 코너 {TRACK_MIN_CORNERS}개 이상 보이게 — 팔 FK·손목 보정·클램프 "
+                     "오차가 복원에 들어가지 않는다. 보드 작업 좌표에서만 켤 수 있다")
+            self.roi = g.add_vector3("ROI 중심 [m]", initial_value=tuple(cfg["roi_center"]), step=0.005,
+                                     hint="물체를 감싸는 구 — 밖의 depth 는 버린다. 3D 화면의 화살표로도 옮긴다")
+            self.radius = g.add_number("ROI 반경 [m]", initial_value=cfg["roi_radius"], min=0.005,
+                                       max=0.5, step=0.005)
+            self.roi_centre_button = g.add_button("화면 중앙 물체에 ROI 놓기", hint="카메라 화면 한가운데 depth 에 ROI 중심을 놓는다")
+            with g.add_folder("제외 영역 (테이블·받침대)", expand_by_default=False):
+                self.table_enabled = g.add_checkbox("테이블 제외 (높이 확인 후)", initial_value=False,
+                                                    hint="이 높이 아래 depth 를 버린다 — 보드면·테이블")
+                self.table_z = g.add_number("바닥 제외 높이 z [m]", initial_value=0.0, step=0.001)
+                self.support_enabled = g.add_checkbox("추가 영역 제외 (받침대·잡음)", initial_value=False,
+                                                      hint="이 상자 안 depth 를 버린다 — 받침대 등")
+                self.support_pos = g.add_vector3("제외 영역 중심 [m]", initial_value=(0.25, 0.0, 0.025), step=0.005)
+                self.support_dims = g.add_vector3("제외 영역 크기 [m]", initial_value=(0.10, 0.10, 0.05),
+                                                  min=(0.001, 0.001, 0.001), step=0.005)
+            self.capture_button = g.add_button("정지한 자세 촬영",
+                                               hint="팔이 멈춘 뒤 누른다 — 자동 순회(pose_tour --capture)는 이 버튼과 같은 촬영을 부른다")
+            self.capture_status = g.add_markdown("0장")
+
+    def _build_recon_folder(self, g) -> None:
+        """3. 복원 — voxel·ICP·실행."""
+        with g.add_folder("3. 복원", expand_by_default=True):
+            self.voxel = g.add_number("TSDF voxel [mm]", initial_value=1.0, min=0.2, max=5.0, step=0.2,
+                                      hint="작을수록 세밀하지만 잡음도 그대로 남는다 — 보통 1–2 mm")
+            self.icp = g.add_checkbox("ICP 자세 보정", initial_value=False,
+                                      hint="장 사이 어긋남을 형상으로 맞춘다 — 보드 추적이면 보통 끈다")
+            self.recon_button = g.add_button("촬영 프레임으로 복원", hint="PLY·OBJ 를 작업 좌표로 저장한다 — 원본 프레임은 그대로")
+            self.recon_status = g.add_markdown("")
+
+    def _build_display_folder(self, g) -> None:
+        """표시 — 점군·카메라·보정 3D 토글."""
+        with g.add_folder("표시", expand_by_default=False):
+            self.show_live = g.add_checkbox("현재 카메라 점군 보기", initial_value=True,
+                                            hint="카메라 RGB 색으로 칠한 실시간 depth 점 — 표시 전용")
+            self.show_camera = g.add_checkbox("현재 카메라 위치·촬영 방향 보기", initial_value=True,
+                                              hint="주황: 현재 카메라 / 파랑: 저장된 촬영 시점")
+            self.camera_style = g.add_dropdown("카메라 아이콘", options=tuple(CAMERA_STYLES),
+                                               initial_value=DEFAULT_CAMERA_STYLE)
+            self.show_clouds = g.add_checkbox("촬영 점군 보기", initial_value=True)
+            self.show_calibration = g.add_checkbox("보드 겹침·depth 검증 3D 보기", initial_value=True,
+                                                   hint="보정 계산 후 학습 보드(파랑)·검증 보드(초록)·기준 보드(노랑)")
+
+    def _wire_widgets(self) -> None:
+        """ROI 기즈모와 위젯 → 핸들러 연결(전부 _action() 을 거친다), 첫 ROI 그리기."""
+        self.roi_handle = self.server.scene.add_transform_controls("/roi_gizmo", scale=0.07,
+                                                                   position=tuple(self.roi.value),
+                                                                   disable_rotations=True)
+        self.roi.on_update(lambda _: self._roi_changed())
+        self.radius.on_update(lambda _: self._draw_roi())
+
+        @self.roi_handle.on_update
+        def moved(_):
+            if not self._roi_busy:
+                self.roi.value = tuple(self.roi_handle.position)
+
+        self.board_button.on_click(lambda e: e.client.send_file_download("piper_charuco_20mm.svg",
+                                                                         self.board.svg().encode()))
+        self.cal_capture.on_click(lambda _: self._action(self._cal_capture))
+        self.cal_solve.on_click(lambda _: self._action(self._cal_solve))
+        self.hold_capture.on_click(lambda _: self._action(lambda: self._cal_capture(holdout=True)))
+        self.cal_accept.on_click(lambda _: self._action(self._cal_accept))
+        self.toggle_sample.on_click(lambda _: self._action(self._toggle_sample))
+        self.capture_button.on_click(lambda _: self._action(self.capture))
+        self.new_scan_button.on_click(lambda _: self._action(self._new_scan))
+        self.board_frame_button.on_click(lambda _: self._action(self._set_board_frame))
+        self.roi_centre_button.on_click(lambda _: self._action(self._centre_roi))
+        self.recon_button.on_click(lambda _: self._action(self._start_reconstruction))
+        self.show_clouds.on_update(lambda _: self._cloud_visibility())
+        self.show_live.on_update(lambda _: self._live_visibility())
+        self.show_camera.on_update(lambda _: self._camera_visibility())
+        self.camera_style.on_update(lambda _: self._camera_style_changed())
+        self.show_calibration.on_update(lambda _: self._cal_visibility())
+        self._draw_roi()
 
     # ── 동작 디스패치 — 버튼·촬영 서비스는 전부 _action() 을 거친다(잠금·오류 표시) ───────────────────────────────────────────
     def _remote_capture(self, _request, response):

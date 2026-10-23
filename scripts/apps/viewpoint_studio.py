@@ -416,7 +416,6 @@ class Studio:
         # 이건 설정이 아니라 **내비게이션**이라 접히면 물체를 바꿀 방법이 사라진다.
         self.object_dd = g.add_dropdown("Object", options=self.objects, initial_value=initial_object)
 
-        initial_overlap = default_overlap_pct()
 
         # "저장본을 불러온다" 와 "새로 만든다" 는 같은 질문(**이 물체의 viewpoint 를 어디서
         # 얻나**)의 두 답이다. 예전에는 패널 반대편에 떨어져 있었다 — 한 지붕 아래 둔다.
@@ -424,217 +423,12 @@ class Studio:
             self.existing_dd = g.add_dropdown(
                 "Saved viewpoints", options=[NONE_LABEL], initial_value=NONE_LABEL)
 
-            # 카메라의 물리 스펙만 — 이 셋이 h5 metadata/camera_spec 으로 저장되고, 그 h5 를 읽는
-            # IK/궤적/GLNS/Isaac 이 config 대신 이 값을 쓴다. h5 를 로드하면 그 파일 값으로
-            # 맞춰진다(_adopt_camera_spec).
-            with g.add_folder("Camera spec"):
-                self.nb_fov_w = g.add_number(
-                    "FOV width (mm)", initial_value=float(config.CAMERA_FOV_WIDTH_MM),
-                    min=FOV_MIN_MM, max=FOV_MAX_MM, step=1.0)
-                self.nb_fov_h = g.add_number(
-                    "FOV height (mm)", initial_value=float(config.CAMERA_FOV_HEIGHT_MM),
-                    min=FOV_MIN_MM, max=FOV_MAX_MM, step=1.0)
-                # 하한이 물리 제약이다 — 이보다 작으면 검사면이 렌즈 배럴 안쪽에 놓인다.
-                self.nb_wd = g.add_number(
-                    "Working distance (mm)", initial_value=float(config.CAMERA_WORKING_DISTANCE_MM),
-                    min=WD_MIN_MM, max=WD_MAX_MM, step=1.0)
-                # 검사 품질 한계 두 개. 이 둘 + 면의 곡률이 '유효 FOV' 를 정한다 —
-                # 곡률이 급한 면은 프레임 가장자리가 기울고 멀어져 공칭 FOV 를 다 못 쓴다.
-                # 곡면 정의가 필요하므로 CAD faces 샘플러에서만 반영된다.
-                # 켜고 끄는 것을 **체크박스**로 뺀다. 예전에는 숫자 0 이 '제한 없음' 이었는데,
-                # 0 은 물리적으로 '가장 엄격'(입사각 0° 만 허용)으로 읽혀 뜻이 정반대였다.
-                # 숫자 칸은 이제 항상 '실제 한계값' 만 담는다 — 끄면 그 값이 무시된다.
-                self.cb_incidence = g.add_checkbox(
-                    "Limit incidence", initial_value=_is_finite_limit(
-                        config.CAMERA_MAX_INCIDENCE_DEG),
-                    hint="끄면 입사각 제한을 걸지 않는다 (config.NO_LIMIT 과 같다)")
-                self.nb_incidence = g.add_number(
-                    "Max incidence (°)", initial_value=_limit_or(
-                        config.CAMERA_MAX_INCIDENCE_DEG, 45.0),
-                    min=1.0, max=89.0, step=5.0,
-                    hint="프레임 가장자리에서 표면이 기울어 보여도 되는 한계 "
-                         "(CAD faces 샘플러 전용)")
-                self.cb_dof = g.add_checkbox(
-                    "Limit depth of field", initial_value=_is_finite_limit(
-                        config.CAMERA_DEPTH_OF_FIELD_MM),
-                    hint="끄면 심도 제한을 걸지 않는다 (config.NO_LIMIT 과 같다)")
-                self.nb_dof = g.add_number(
-                    "Depth of field ± (mm)", initial_value=_limit_or(
-                        config.CAMERA_DEPTH_OF_FIELD_MM, 10.0),
-                    min=0.1, max=100.0, step=1.0,
-                    hint="초점이 맞는 거리 범위 (CAD faces 샘플러 전용)")
+            self._build_camera_spec(g)
+            self._build_target(g, initial_object)
+            self._build_sampling(g)
+            self._build_graph(g)
+            self._build_save(g)
 
-            # 무엇을 검사하나 — 파일, 그 파일에서 고른 대상, 그리고 후보 적격성 필터.
-            # 예전에는 Mesh/Faces 두 폴더였는데 경계가 실제와 달랐다: '어느 면을 검사할지'
-            # 를 정하는 노브가 Part(Mesh)와 Material RGB(Faces)로 갈라져 있어, 같은 질문의
-            # 두 답이 서로 다른 폴더에 앉아 있었다.
-            with g.add_folder("Target"):
-                # ── 어느 파일의 기하인가 ─────────────────────────────────────
-                # 기본은 source.obj 지만 CAD 원본(.stp)을 바로 읽어 비교할 수 있다. STEP 은
-                # B-rep 이라 삼각형이 없어 테셀레이션을 거치고, CAD 좌표계를 쓰므로
-                # source.obj 자세/원점에 자동 정렬한다(load_meshes).
-                self.dd_mesh = g.add_dropdown(
-                    "Mesh source", options=("source.obj",), initial_value="source.obj",
-                    hint="data/{object}/mesh/ 안의 메시 파일. .stp 는 CAD 원본")
-                # STEP 테셀레이션 허용 오차는 노브로 두지 않는다. STEP 에는 삼각형이 없어
-                # 화면·가림 광선·convex hull·auto align 용으로 만들어야 하는데, **CAD faces
-                # 샘플러의 점과 법선은 곡면에서 직접 나오므로 이 값과 무관**하다. 실측:
-                # square_structure 를 0.02·0.1·2.0mm 로 테셀레이션해도 32점 · 커버리지
-                # 100% · 접근 불가 255cm² 로 전부 같았다(삼각형 수는 2,084 vs 964 vs 892).
-                # 결과를 안 바꾸는 노브는 "뭘 넣어야 하지" 만 묻게 한다.
-                # 바꿔야 할 일이 생기면 cli.py 의 --mesh-tol 이 남아 있다.
-                # STEP 은 CAD 좌표계를 그대로 들고 온다. auto 는 source.obj 와 방향별 면적
-                # 분포를 맞추는데, 두 파일이 다른 형상이면(어셈블리 vs 부품) 사실상 동점이
-                # 되어 물체가 뒤집힌다 — 그때 손으로 못박으라고 둔 노브다.
-                self.dd_align = g.add_dropdown(
-                    "Align", options=("auto", "z-up", "y-up", "none"), initial_value="auto",
-                    hint="CAD 의 어느 축이 '위' 인가. auto 는 source.obj 와 맞춘다"
-                         "(모호하면 콘솔에 경고가 뜬다)")
-
-                # ── 그 파일에서 무엇이 검사 대상인가 ────────────────────────
-                # 아래 둘은 **같은 일**을 파일 종류별로 한다. 동시에 살지 않는다: .stp 를
-                # 고르면 Material 칸이 비고(B-rep 면에는 삼각형 색이 없다), .obj 는 부품이
-                # 하나뿐이라 Part 가 (all) 로 고정된다. 기본값은 둘 다 config 표에서 온다 —
-                # 화면만 봐서는 왜 개수가 그렇게 나왔는지 알 수 없던 것을 드러낸 자리다.
-                self.dd_part = g.add_dropdown(
-                    "Part", options=(PART_ALL,), initial_value=PART_ALL,
-                    hint="[.stp] 파일 안의 부품(솔리드). 검사 대상만 샘플링하고 자세·원점도 "
-                         "그 부품 기준으로 맞춘다. 기본값 = config.OBJECT_TARGET_PART")
-                self.tb_material = g.add_text(
-                    "Material RGB", initial_value=config.OBJECT_TARGET_MATERIAL.get(
-                        initial_object) or "",
-                    hint="[.obj] 예 '0,255,0' — 그 재질 면만 검사한다. 비우면 메시 전체. "
-                         "기본값 = config.OBJECT_TARGET_MATERIAL")
-
-                # ── 뽑은 점 중 무엇을 후보로 남기나 ─────────────────────────
-                self.cb_filter_bottom = g.add_checkbox(
-                    "Filter bottom faces", initial_value=True,
-                    hint="아래를 보는 viewpoint 제거 — 로봇이 밑에서 올려다볼 수 없다")
-                self.nb_bottom_angle = g.add_number(
-                    "Bottom angle (°)", initial_value=80.0, min=1.0, max=179.0, step=1.0,
-                    hint="월드 −z 에서 이 각 안쪽을 보는 면을 버린다 (기본 80)")
-                # 법선 필터로는 못 잡는 것: 파인 곳·지그 뒤. 카메라 자리에서 광선을 쏴
-                # 실제로 보이는지 묻는다. 가림체는 어셈블리 전체(지그 포함)다.
-                self.cb_filter_occluded = g.add_checkbox(
-                    "Filter occluded (ray)", initial_value=True,
-                    hint="카메라 자리에서 안 보이는 점 제거 — 물체 자신이나 지그에 "
-                         "가려지는 경우")
-
-            # 아래 넷은 파이프라인의 **단계** 다: 후보를 만들고 → 그중 일부를 고르고 →
-            # 덮였는지 세고 → 남은 점 위에 GLNS 순서 제약 그래프를 만든다. 예전에는 넷이
-            # "Generate viewpoints" 한 폴더에 섞여 있어, 그래프 노브(Max edge/normal/k)가
-            # 점의 개수나 위치를 바꾼다고 읽혔다 — 그 셋은 점이 다 정해진 **뒤** 에만 쓴다.
-            with g.add_folder("Candidates"):
-                # 어디에 점을 뿌리나: 삼각형 위(FPS) vs CAD 곡면 위(면별 (u,v) 격자).
-                # 후자는 STEP 소스에서만 되고, 법선이 해석적이라 테셀레이션 오차가 없다.
-                self.dd_sampler = g.add_dropdown(
-                    "Sampler", options=(SAMPLER_FPS, SAMPLER_BREP),
-                    initial_value=SAMPLER_FPS,
-                    hint=f"CAD faces 는 Mesh source 가 .stp 일 때만 — 면마다 FOV 격자를 깔고 "
-                         f"트리밍 경계 안쪽만 남긴다(법선이 해석적이라 테셀레이션 오차 0). "
-                         f".obj 로 돌아가면 자동으로 Surface FPS 가 된다. "
-                         f"Surface FPS 로 .stp 를 읽으면 점이 삼각형에서 나오므로 "
-                         f"{DEFAULT_STEP_TOL_LINEAR}mm 테셀레이션이 결과를 정한다")
-                # overlap 은 카메라 속성이 아니라 **샘플링 파라미터**라 h5 camera_spec 이
-                # 아니라 여기 산다(ViewpointGenParams 도 camera_spec property 밖에 둔다).
-                #
-                # CAD faces 에서 겹침은 더 이상 커버리지를 만드는 수단이 아니다: 프레임이
-                # 사각형이라 겹침 0 으로도 타일링되고, 곡률·DOF 는 유효 FOV 를 줄이는 쪽으로
-                # 이미 반영된다(옛날의 50% 겹침이 그 둘을 근사하려던 대용품이었다). 남은
-                # 역할은 오차 여유뿐 — 행마다 u 간격을 그 행에서 재기 때문에, 행 중앙에서
-                # 멀어지면 u 눈금이 조금 어긋난다(curved_structure 0%→98.6%, 10%→99.8%).
-                # Surface FPS 는 프레임 모형 자체가 없어 여전히 50% 가 필요하다.
-                self.nb_overlap = g.add_number(
-                    "FOV overlap (%)", initial_value=initial_overlap,
-                    min=OVERLAP_MIN_PCT, max=OVERLAP_MAX_PCT, step=1,
-                    hint="이웃 촬영이 겹치는 비율 — 간격 = FOV × (1-overlap). CAD faces 는 "
-                         "오차 여유라 ≈10% 면 되고, Surface FPS 는 50% 가 필요하다")
-                # 필렛(모서리를 굴린 좁은 면)은 노브로 두지 않는다. 반지름이
-                # DEFAULT_FILLET_MAX_RADIUS_MM 보다 작은 원통/토러스 면은 건너뛰고, 이웃 면
-                # 촬영이 그 자리를 덮는다(측정: square_structure 의 건너뛴 필렛 12면이
-                # 29.3/29.3cm² = 100% 덮임 — 커버리지 분모에는 그대로 남으므로 가정이 틀리면
-                # 바로 드러난다).
-                #
-                # 값을 바꿔서 좋아지는 경우를 못 찾았다. 0(전부 샘플링)으로 두면 유효 FOV 가
-                # 0.5mm 까지 좁아지는 면이 생겨 greedy 가 좁은 프레임을 여러 개 이어붙인다 —
-                # cylinder_sample 입사각 45°: 21점 → 31점(+48%), 커버리지는 양쪽 100%.
-                # 물체마다 달리 줘야 할 일이 생기면 config 표로 옮긴다(OBJECT_TARGET_PART 처럼).
-            # 후보 풀에서 무엇을 쓸지 — **줄이는 결정은 여기 한 곳에서만** 한다.
-            # 한때 구멍 보충이 Candidates 자리에서 자체 greedy 를 돌렸는데, set cover 가
-            # 두 번 일어나 어느 쪽이 최종 집합을 정했는지 알 수 없었다.
-            #
-            # greedy 는 격자에 **구멍 후보**(덮이지 않은 셀을 정면으로 보는 자리)를 더한
-            # 풀에서 고른다. 그래서 샘플러 혼자로는 안 되던 곳까지 닫으면서 점은 오히려
-            # 준다: curved_structure 45° 60점 97.8% → 54점 100%.
-            with g.add_folder("Selection"):
-                # 필드 이름은 'Selection' 이 아니라 'Mode' 다 — 폴더가 이미 Selection 이라
-                # 같은 말을 두 번 하게 된다.
-                self.dd_selection = g.add_dropdown(
-                    "Mode", options=tuple(SELECTION_LABELS),
-                    initial_value="최소 집합 (greedy)",
-                    hint="샘플러 그대로 = 뽑은 점을 그대로 쓴다(구멍이 남을 수 있다, 진단용). "
-                         "최소 집합 = 못 덮은 셀을 겨냥한 후보까지 넣고 그 풀에서 "
-                         "커버리지를 채우는 최소 집합을 고른다 (CAD faces 전용)")
-                self.nb_sel_target = g.add_number(
-                    "Target coverage (%)", initial_value=100.0, min=50.0, max=100.0, step=1.0,
-                    hint="greedy 가 이 커버리지에 도달하면 멈춘다. 후보 전체로도 못 미치면 "
-                         "더 보탤 것이 없을 때까지")
-
-            # 생성 결과가 면을 실제로 덮는지 (u,v) 셀로 센다. Selection 과 **같은 판정**
-            # (visibility.sees)을 쓰므로 두 숫자가 어긋날 수 없다.
-            with g.add_folder("Verify"):
-                self.cb_coverage = g.add_checkbox(
-                    "Coverage check", initial_value=True,
-                    hint="면마다 매개변수 공간을 잘게 나눠 '덮임/덮을 수 없음/구멍' 을 센다 "
-                         "(CAD faces 전용, 0.5초 내외)")
-
-            # 위 세 폴더를 한 번에 돌린다. 버튼이 폴더 **밖** 에 있는 이유 —
-            # 어느 한 단계가 아니라 후보·선택·검증 전부를 실행한다.
-            self.btn_generate = g.add_button("Generate viewpoints")
-            self.gen_status = g.add_markdown("Idle.")
-
-            # 점이 다 정해진 뒤, 그 위에 GLNS 의 순서 제약 그래프를 만든다. 점의 개수·위치는
-            # 이 셋으로 바뀌지 않는다 — 바뀌는 것은 간선(= GLNS 가 고를 수 있는 이동)뿐.
-            #
-            # 노브 이름은 알고리즘이 아니라 **무엇의 상한인지**를 말하게 한다. 'delaunay'
-            # 접두사는 붙이지 않는다 — 그건 폴더/hint 가 이미 말한다. 앞의 둘이 그래프 '모양'
-            # 을 정하고, k 는 '탐색 폭' 이라 성격이 달라 맨 아래에 둔다. 셋 다 슬라이더가
-            # 아니라 number 다: 끌어도 Build graph 전까지 화면이 바뀌지 않아, 드래그
-            # 어포던스가 지키지 못할 약속을 하기 때문이다.
-            #
-            # 간선 길이 상한을 mm 로 미리 보여주고 싶어지는데, 하지 않는다: factor 는
-            # 표면 간격이 아니라 **카메라 위치** 간격에 곱해지고, 카메라는 WD 만큼
-            # 떨어져 곡면에서 부챗살처럼 벌어진다(cylinder_sample: 표면 9.5mm vs
-            # 카메라 31.1mm, 국소 최대 152mm). 생성 전에는 맞는 값을 낼 수 없다.
-            # 같은 이유로 상한이 5 면 모자란다: cylinder_sample 의 CAD 격자는 한 기둥 안
-            # 간격 ~25mm 에 옆 기둥까지 ~218mm 라 8 이상이어야 기둥끼리 이어진다.
-            with g.add_folder("Solver graph"):
-                self.nb_distfactor = g.add_number(
-                    "Max edge length (×)",
-                    initial_value=DEFAULT_DELAUNAY_DISTANCE_FACTOR,
-                    min=1.0, max=12.0, step=0.1,
-                    hint="간선 길이 상한 — 주변 카메라 위치 간격의 배수")
-                self.nb_maxangle = g.add_number(
-                    "Max normal angle (°)",
-                    initial_value=DEFAULT_DELAUNAY_MAX_NORMAL_ANGLE_DEG,
-                    min=15, max=180, step=5,
-                    hint="두 점의 법선이 이보다 벌어지면 잇지 않는다 (90° = 반대편 면 차단)")
-                self.nb_knn = g.add_number(
-                    "Neighbor search (k)", initial_value=DEFAULT_DELAUNAY_NEIGHBORS,
-                    min=3, max=30, step=1,
-                    hint="삼각분할 후보로 볼 이웃 수")
-                # 그래프는 **점을 다시 뽑지 않는다** — 이 버튼이 폴더 안에 있는 이유다.
-                # 카메라 스펙이 점을 정하고, 이 셋이 그 위의 이동 제약을 정한다.
-                self.btn_graph = g.add_button("Build graph")
-                self.graph_status = g.add_markdown("Idle.")
-
-            # 저장은 앞의 결과 전체를 쓴다 — 그래서 폴더 밖, 맨 아래다.
-            # ⚠ h5 에는 그래프가 **있어야** 한다: glns/solve.py 가 adjacency 없는 파일을
-            #   ValueError 로 거부한다. 그래서 없으면 Save 가 먼저 만든다.
-            self.btn_save = g.add_button("Save h5")
-            self.save_status = g.add_markdown("Idle.")
-
-        # 스크래치 — viewpoint 와 같은 화면에 놓고, 어느 카메라가 보는지 센다.
         self.defects = DefectsPanel(self)
         self.defects.build_gui(g)
 
@@ -642,6 +436,237 @@ class Studio:
         self.scan = ScanPanel(self)
         self.scan.build_gui(g)
 
+        self._build_display(g)
+
+        self.info = g.add_markdown(IDLE_HINT)
+
+        self._wire_callbacks()
+
+    def _build_camera_spec(self, g) -> None:
+        """Camera spec 폴더 — FOV·WD·검사 품질 한계(h5 metadata/camera_spec 으로 저장된다)."""
+        # 카메라의 물리 스펙만 — 이 셋이 h5 metadata/camera_spec 으로 저장되고, 그 h5 를 읽는
+        # IK/궤적/GLNS/Isaac 이 config 대신 이 값을 쓴다. h5 를 로드하면 그 파일 값으로
+        # 맞춰진다(_adopt_camera_spec).
+        with g.add_folder("Camera spec"):
+            self.nb_fov_w = g.add_number(
+                "FOV width (mm)", initial_value=float(config.CAMERA_FOV_WIDTH_MM),
+                min=FOV_MIN_MM, max=FOV_MAX_MM, step=1.0)
+            self.nb_fov_h = g.add_number(
+                "FOV height (mm)", initial_value=float(config.CAMERA_FOV_HEIGHT_MM),
+                min=FOV_MIN_MM, max=FOV_MAX_MM, step=1.0)
+            # 하한이 물리 제약이다 — 이보다 작으면 검사면이 렌즈 배럴 안쪽에 놓인다.
+            self.nb_wd = g.add_number(
+                "Working distance (mm)", initial_value=float(config.CAMERA_WORKING_DISTANCE_MM),
+                min=WD_MIN_MM, max=WD_MAX_MM, step=1.0)
+            # 검사 품질 한계 두 개. 이 둘 + 면의 곡률이 '유효 FOV' 를 정한다 —
+            # 곡률이 급한 면은 프레임 가장자리가 기울고 멀어져 공칭 FOV 를 다 못 쓴다.
+            # 곡면 정의가 필요하므로 CAD faces 샘플러에서만 반영된다.
+            # 켜고 끄는 것을 **체크박스**로 뺀다. 예전에는 숫자 0 이 '제한 없음' 이었는데,
+            # 0 은 물리적으로 '가장 엄격'(입사각 0° 만 허용)으로 읽혀 뜻이 정반대였다.
+            # 숫자 칸은 이제 항상 '실제 한계값' 만 담는다 — 끄면 그 값이 무시된다.
+            self.cb_incidence = g.add_checkbox(
+                "Limit incidence", initial_value=_is_finite_limit(
+                    config.CAMERA_MAX_INCIDENCE_DEG),
+                hint="끄면 입사각 제한을 걸지 않는다 (config.NO_LIMIT 과 같다)")
+            self.nb_incidence = g.add_number(
+                "Max incidence (°)", initial_value=_limit_or(
+                    config.CAMERA_MAX_INCIDENCE_DEG, 45.0),
+                min=1.0, max=89.0, step=5.0,
+                hint="프레임 가장자리에서 표면이 기울어 보여도 되는 한계 "
+                     "(CAD faces 샘플러 전용)")
+            self.cb_dof = g.add_checkbox(
+                "Limit depth of field", initial_value=_is_finite_limit(
+                    config.CAMERA_DEPTH_OF_FIELD_MM),
+                hint="끄면 심도 제한을 걸지 않는다 (config.NO_LIMIT 과 같다)")
+            self.nb_dof = g.add_number(
+                "Depth of field ± (mm)", initial_value=_limit_or(
+                    config.CAMERA_DEPTH_OF_FIELD_MM, 10.0),
+                min=0.1, max=100.0, step=1.0,
+                hint="초점이 맞는 거리 범위 (CAD faces 샘플러 전용)")
+
+    def _build_target(self, g, initial_object: str) -> None:
+        """Target 폴더 — 어느 파일의 어느 부품/재질을 검사하고, 뽑은 점 중 무엇을 남기나."""
+        # 무엇을 검사하나 — 파일, 그 파일에서 고른 대상, 그리고 후보 적격성 필터.
+        # 예전에는 Mesh/Faces 두 폴더였는데 경계가 실제와 달랐다: '어느 면을 검사할지'
+        # 를 정하는 노브가 Part(Mesh)와 Material RGB(Faces)로 갈라져 있어, 같은 질문의
+        # 두 답이 서로 다른 폴더에 앉아 있었다.
+        with g.add_folder("Target"):
+            # ── 어느 파일의 기하인가 ─────────────────────────────────────
+            # 기본은 source.obj 지만 CAD 원본(.stp)을 바로 읽어 비교할 수 있다. STEP 은
+            # B-rep 이라 삼각형이 없어 테셀레이션을 거치고, CAD 좌표계를 쓰므로
+            # source.obj 자세/원점에 자동 정렬한다(load_meshes).
+            self.dd_mesh = g.add_dropdown(
+                "Mesh source", options=("source.obj",), initial_value="source.obj",
+                hint="data/{object}/mesh/ 안의 메시 파일. .stp 는 CAD 원본")
+            # STEP 테셀레이션 허용 오차는 노브로 두지 않는다. STEP 에는 삼각형이 없어
+            # 화면·가림 광선·convex hull·auto align 용으로 만들어야 하는데, **CAD faces
+            # 샘플러의 점과 법선은 곡면에서 직접 나오므로 이 값과 무관**하다. 실측:
+            # square_structure 를 0.02·0.1·2.0mm 로 테셀레이션해도 32점 · 커버리지
+            # 100% · 접근 불가 255cm² 로 전부 같았다(삼각형 수는 2,084 vs 964 vs 892).
+            # 결과를 안 바꾸는 노브는 "뭘 넣어야 하지" 만 묻게 한다.
+            # 바꿔야 할 일이 생기면 cli.py 의 --mesh-tol 이 남아 있다.
+            # STEP 은 CAD 좌표계를 그대로 들고 온다. auto 는 source.obj 와 방향별 면적
+            # 분포를 맞추는데, 두 파일이 다른 형상이면(어셈블리 vs 부품) 사실상 동점이
+            # 되어 물체가 뒤집힌다 — 그때 손으로 못박으라고 둔 노브다.
+            self.dd_align = g.add_dropdown(
+                "Align", options=("auto", "z-up", "y-up", "none"), initial_value="auto",
+                hint="CAD 의 어느 축이 '위' 인가. auto 는 source.obj 와 맞춘다"
+                     "(모호하면 콘솔에 경고가 뜬다)")
+
+            # ── 그 파일에서 무엇이 검사 대상인가 ────────────────────────
+            # 아래 둘은 **같은 일**을 파일 종류별로 한다. 동시에 살지 않는다: .stp 를
+            # 고르면 Material 칸이 비고(B-rep 면에는 삼각형 색이 없다), .obj 는 부품이
+            # 하나뿐이라 Part 가 (all) 로 고정된다. 기본값은 둘 다 config 표에서 온다 —
+            # 화면만 봐서는 왜 개수가 그렇게 나왔는지 알 수 없던 것을 드러낸 자리다.
+            self.dd_part = g.add_dropdown(
+                "Part", options=(PART_ALL,), initial_value=PART_ALL,
+                hint="[.stp] 파일 안의 부품(솔리드). 검사 대상만 샘플링하고 자세·원점도 "
+                     "그 부품 기준으로 맞춘다. 기본값 = config.OBJECT_TARGET_PART")
+            self.tb_material = g.add_text(
+                "Material RGB", initial_value=config.OBJECT_TARGET_MATERIAL.get(
+                    initial_object) or "",
+                hint="[.obj] 예 '0,255,0' — 그 재질 면만 검사한다. 비우면 메시 전체. "
+                     "기본값 = config.OBJECT_TARGET_MATERIAL")
+
+            # ── 뽑은 점 중 무엇을 후보로 남기나 ─────────────────────────
+            self.cb_filter_bottom = g.add_checkbox(
+                "Filter bottom faces", initial_value=True,
+                hint="아래를 보는 viewpoint 제거 — 로봇이 밑에서 올려다볼 수 없다")
+            self.nb_bottom_angle = g.add_number(
+                "Bottom angle (°)", initial_value=80.0, min=1.0, max=179.0, step=1.0,
+                hint="월드 −z 에서 이 각 안쪽을 보는 면을 버린다 (기본 80)")
+            # 법선 필터로는 못 잡는 것: 파인 곳·지그 뒤. 카메라 자리에서 광선을 쏴
+            # 실제로 보이는지 묻는다. 가림체는 어셈블리 전체(지그 포함)다.
+            self.cb_filter_occluded = g.add_checkbox(
+                "Filter occluded (ray)", initial_value=True,
+                hint="카메라 자리에서 안 보이는 점 제거 — 물체 자신이나 지그에 "
+                     "가려지는 경우")
+
+    def _build_sampling(self, g) -> None:
+        """Candidates·Selection·Verify 폴더와 Generate 버튼 — 점을 만드는 세 단계를 한 번에 돌린다."""
+        initial_overlap = default_overlap_pct()
+        # 아래 넷은 파이프라인의 **단계** 다: 후보를 만들고 → 그중 일부를 고르고 →
+        # 덮였는지 세고 → 남은 점 위에 GLNS 순서 제약 그래프를 만든다. 예전에는 넷이
+        # "Generate viewpoints" 한 폴더에 섞여 있어, 그래프 노브(Max edge/normal/k)가
+        # 점의 개수나 위치를 바꾼다고 읽혔다 — 그 셋은 점이 다 정해진 **뒤** 에만 쓴다.
+        with g.add_folder("Candidates"):
+            # 어디에 점을 뿌리나: 삼각형 위(FPS) vs CAD 곡면 위(면별 (u,v) 격자).
+            # 후자는 STEP 소스에서만 되고, 법선이 해석적이라 테셀레이션 오차가 없다.
+            self.dd_sampler = g.add_dropdown(
+                "Sampler", options=(SAMPLER_FPS, SAMPLER_BREP),
+                initial_value=SAMPLER_FPS,
+                hint=f"CAD faces 는 Mesh source 가 .stp 일 때만 — 면마다 FOV 격자를 깔고 "
+                     f"트리밍 경계 안쪽만 남긴다(법선이 해석적이라 테셀레이션 오차 0). "
+                     f".obj 로 돌아가면 자동으로 Surface FPS 가 된다. "
+                     f"Surface FPS 로 .stp 를 읽으면 점이 삼각형에서 나오므로 "
+                     f"{DEFAULT_STEP_TOL_LINEAR}mm 테셀레이션이 결과를 정한다")
+            # overlap 은 카메라 속성이 아니라 **샘플링 파라미터**라 h5 camera_spec 이
+            # 아니라 여기 산다(ViewpointGenParams 도 camera_spec property 밖에 둔다).
+            #
+            # CAD faces 에서 겹침은 더 이상 커버리지를 만드는 수단이 아니다: 프레임이
+            # 사각형이라 겹침 0 으로도 타일링되고, 곡률·DOF 는 유효 FOV 를 줄이는 쪽으로
+            # 이미 반영된다(옛날의 50% 겹침이 그 둘을 근사하려던 대용품이었다). 남은
+            # 역할은 오차 여유뿐 — 행마다 u 간격을 그 행에서 재기 때문에, 행 중앙에서
+            # 멀어지면 u 눈금이 조금 어긋난다(curved_structure 0%→98.6%, 10%→99.8%).
+            # Surface FPS 는 프레임 모형 자체가 없어 여전히 50% 가 필요하다.
+            self.nb_overlap = g.add_number(
+                "FOV overlap (%)", initial_value=initial_overlap,
+                min=OVERLAP_MIN_PCT, max=OVERLAP_MAX_PCT, step=1,
+                hint="이웃 촬영이 겹치는 비율 — 간격 = FOV × (1-overlap). CAD faces 는 "
+                     "오차 여유라 ≈10% 면 되고, Surface FPS 는 50% 가 필요하다")
+            # 필렛(모서리를 굴린 좁은 면)은 노브로 두지 않는다. 반지름이
+            # DEFAULT_FILLET_MAX_RADIUS_MM 보다 작은 원통/토러스 면은 건너뛰고, 이웃 면
+            # 촬영이 그 자리를 덮는다(측정: square_structure 의 건너뛴 필렛 12면이
+            # 29.3/29.3cm² = 100% 덮임 — 커버리지 분모에는 그대로 남으므로 가정이 틀리면
+            # 바로 드러난다).
+            #
+            # 값을 바꿔서 좋아지는 경우를 못 찾았다. 0(전부 샘플링)으로 두면 유효 FOV 가
+            # 0.5mm 까지 좁아지는 면이 생겨 greedy 가 좁은 프레임을 여러 개 이어붙인다 —
+            # cylinder_sample 입사각 45°: 21점 → 31점(+48%), 커버리지는 양쪽 100%.
+            # 물체마다 달리 줘야 할 일이 생기면 config 표로 옮긴다(OBJECT_TARGET_PART 처럼).
+        # 후보 풀에서 무엇을 쓸지 — **줄이는 결정은 여기 한 곳에서만** 한다.
+        # 한때 구멍 보충이 Candidates 자리에서 자체 greedy 를 돌렸는데, set cover 가
+        # 두 번 일어나 어느 쪽이 최종 집합을 정했는지 알 수 없었다.
+        #
+        # greedy 는 격자에 **구멍 후보**(덮이지 않은 셀을 정면으로 보는 자리)를 더한
+        # 풀에서 고른다. 그래서 샘플러 혼자로는 안 되던 곳까지 닫으면서 점은 오히려
+        # 준다: curved_structure 45° 60점 97.8% → 54점 100%.
+        with g.add_folder("Selection"):
+            # 필드 이름은 'Selection' 이 아니라 'Mode' 다 — 폴더가 이미 Selection 이라
+            # 같은 말을 두 번 하게 된다.
+            self.dd_selection = g.add_dropdown(
+                "Mode", options=tuple(SELECTION_LABELS),
+                initial_value="최소 집합 (greedy)",
+                hint="샘플러 그대로 = 뽑은 점을 그대로 쓴다(구멍이 남을 수 있다, 진단용). "
+                     "최소 집합 = 못 덮은 셀을 겨냥한 후보까지 넣고 그 풀에서 "
+                     "커버리지를 채우는 최소 집합을 고른다 (CAD faces 전용)")
+            self.nb_sel_target = g.add_number(
+                "Target coverage (%)", initial_value=100.0, min=50.0, max=100.0, step=1.0,
+                hint="greedy 가 이 커버리지에 도달하면 멈춘다. 후보 전체로도 못 미치면 "
+                     "더 보탤 것이 없을 때까지")
+
+        # 생성 결과가 면을 실제로 덮는지 (u,v) 셀로 센다. Selection 과 **같은 판정**
+        # (visibility.sees)을 쓰므로 두 숫자가 어긋날 수 없다.
+        with g.add_folder("Verify"):
+            self.cb_coverage = g.add_checkbox(
+                "Coverage check", initial_value=True,
+                hint="면마다 매개변수 공간을 잘게 나눠 '덮임/덮을 수 없음/구멍' 을 센다 "
+                     "(CAD faces 전용, 0.5초 내외)")
+
+        # 위 세 폴더를 한 번에 돌린다. 버튼이 폴더 **밖** 에 있는 이유 —
+        # 어느 한 단계가 아니라 후보·선택·검증 전부를 실행한다.
+        self.btn_generate = g.add_button("Generate viewpoints")
+        self.gen_status = g.add_markdown("Idle.")
+
+    def _build_graph(self, g) -> None:
+        """Solver graph 폴더 — 점이 정해진 뒤 그 위의 GLNS 순서 제약 그래프(Build graph)."""
+        # 점이 다 정해진 뒤, 그 위에 GLNS 의 순서 제약 그래프를 만든다. 점의 개수·위치는
+        # 이 셋으로 바뀌지 않는다 — 바뀌는 것은 간선(= GLNS 가 고를 수 있는 이동)뿐.
+        #
+        # 노브 이름은 알고리즘이 아니라 **무엇의 상한인지**를 말하게 한다. 'delaunay'
+        # 접두사는 붙이지 않는다 — 그건 폴더/hint 가 이미 말한다. 앞의 둘이 그래프 '모양'
+        # 을 정하고, k 는 '탐색 폭' 이라 성격이 달라 맨 아래에 둔다. 셋 다 슬라이더가
+        # 아니라 number 다: 끌어도 Build graph 전까지 화면이 바뀌지 않아, 드래그
+        # 어포던스가 지키지 못할 약속을 하기 때문이다.
+        #
+        # 간선 길이 상한을 mm 로 미리 보여주고 싶어지는데, 하지 않는다: factor 는
+        # 표면 간격이 아니라 **카메라 위치** 간격에 곱해지고, 카메라는 WD 만큼
+        # 떨어져 곡면에서 부챗살처럼 벌어진다(cylinder_sample: 표면 9.5mm vs
+        # 카메라 31.1mm, 국소 최대 152mm). 생성 전에는 맞는 값을 낼 수 없다.
+        # 같은 이유로 상한이 5 면 모자란다: cylinder_sample 의 CAD 격자는 한 기둥 안
+        # 간격 ~25mm 에 옆 기둥까지 ~218mm 라 8 이상이어야 기둥끼리 이어진다.
+        with g.add_folder("Solver graph"):
+            self.nb_distfactor = g.add_number(
+                "Max edge length (×)",
+                initial_value=DEFAULT_DELAUNAY_DISTANCE_FACTOR,
+                min=1.0, max=12.0, step=0.1,
+                hint="간선 길이 상한 — 주변 카메라 위치 간격의 배수")
+            self.nb_maxangle = g.add_number(
+                "Max normal angle (°)",
+                initial_value=DEFAULT_DELAUNAY_MAX_NORMAL_ANGLE_DEG,
+                min=15, max=180, step=5,
+                hint="두 점의 법선이 이보다 벌어지면 잇지 않는다 (90° = 반대편 면 차단)")
+            self.nb_knn = g.add_number(
+                "Neighbor search (k)", initial_value=DEFAULT_DELAUNAY_NEIGHBORS,
+                min=3, max=30, step=1,
+                hint="삼각분할 후보로 볼 이웃 수")
+            # 그래프는 **점을 다시 뽑지 않는다** — 이 버튼이 폴더 안에 있는 이유다.
+            # 카메라 스펙이 점을 정하고, 이 셋이 그 위의 이동 제약을 정한다.
+            self.btn_graph = g.add_button("Build graph")
+            self.graph_status = g.add_markdown("Idle.")
+
+    def _build_save(self, g) -> None:
+        """Save h5 — 앞의 결과 전체를 쓴다(그래프가 없으면 먼저 만든다)."""
+        # 저장은 앞의 결과 전체를 쓴다 — 그래서 폴더 밖, 맨 아래다.
+        # ⚠ h5 에는 그래프가 **있어야** 한다: glns/solve.py 가 adjacency 없는 파일을
+        #   ValueError 로 거부한다. 그래서 없으면 Save 가 먼저 만든다.
+        self.btn_save = g.add_button("Save h5")
+        self.save_status = g.add_markdown("Idle.")
+
+    # 스크래치 — viewpoint 와 같은 화면에 놓고, 어느 카메라가 보는지 센다.
+
+    def _build_display(self, g) -> None:
+        """Display 폴더 — 순수 표시 토글 + Solver graph (hops) 렌즈."""
         # 화면에 무엇을 그릴지 — 순수 토글만 둔다. hops 는 표시가 아니라 데이터를 다시
         # 계산하는 렌즈라 여기가 아니라 진단창 옆에 있다.
         with g.add_folder("Display"):
@@ -681,9 +706,9 @@ class Studio:
 
         # 진단줄은 폴더 밖이다 — Display 를 접어도 "다음 단계가 실제로 무엇을 받는가" 는
         # 계속 보여야 한다.
-        self.info = g.add_markdown(IDLE_HINT)
 
-        # callbacks
+    def _wire_callbacks(self) -> None:
+        """위젯 → 핸들러 연결. 생성이 끝난 뒤 한 번."""
         self.object_dd.on_update(lambda _: self._on_object_change())
         self.dd_mesh.on_update(lambda _: self._on_mesh_source_change())
         self.existing_dd.on_update(lambda _: self._on_existing_change())

@@ -39,8 +39,8 @@ from scipy.spatial.transform import Rotation
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from core.realscan.capture import atomic_json, transform  # noqa: E402
-from core.realscan.piper import JOINT_NAMES, PiperFK  # noqa: E402
+from core.realscan.capture import atomic_json  # noqa: E402
+from core.realscan.piper import JOINT_NAMES, load_rig  # noqa: E402
 
 # 스캔 앱의 정지 판정(workcell/scans/piper_d405.yaml capture_guard)과 같은 기준
 STABLE_S, STEP_RAD = 0.5, 0.002
@@ -372,10 +372,8 @@ def main():
     if not 0 <= args.wait <= 30:
         p.error("--wait 는 0~30 s")
 
-    import yaml
-    cfg = yaml.safe_load(Path(args.config).read_text())
-    fk = PiperFK(ROOT / cfg["urdf"], cfg["base_frame"], cfg["tool_frame"])
-    tool_T_depth = transform(yaml.safe_load(Path(args.calibration).read_text())["tool_T_depth"])
+    rig = load_rig(args.config, args.calibration)
+    fk, tool_T_depth = rig.fk, rig.tool_T_depth
     lower = np.array([fk.robot.joint_map[n].limit.lower for n in JOINT_NAMES])
     upper = np.array([fk.robot.joint_map[n].limit.upper for n in JOINT_NAMES])
 

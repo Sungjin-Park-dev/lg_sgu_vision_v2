@@ -29,8 +29,8 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from core.realscan.calibration import CharucoBoard, board_centre_frame  # noqa: E402
-from core.realscan.capture import CameraFrame, CameraModel, transform  # noqa: E402
-from core.realscan.piper import JOINT_NAMES, PiperFK  # noqa: E402
+from core.realscan.capture import CameraFrame, CameraModel  # noqa: E402
+from core.realscan.piper import JOINT_NAMES, load_rig  # noqa: E402
 
 # 이 이상이면 joint1 등 관절 읽기값이나 보드 자리를 의심한다 (보정 퍼짐 ~5mm·1°)
 WARN_DEG, WARN_MM = 1.5, 10.0
@@ -48,15 +48,13 @@ def main():
 
     import cv2
     import rclpy
-    import yaml
     from cv_bridge import CvBridge
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import CameraInfo, Image, JointState
 
-    cfg = yaml.safe_load(Path(args.config).read_text())
-    cal = yaml.safe_load(Path(args.calibration).read_text())
-    fk = PiperFK(ROOT / cfg["urdf"], cfg["base_frame"], cfg["tool_frame"])
-    X, B0 = transform(cal["tool_T_color"]), transform(cal["base_T_board"])
+    rig = load_rig(args.config, args.calibration)
+    cfg, fk = rig.cfg, rig.fk
+    X, B0 = rig.tool_T_color, rig.base_T_board
 
     rclpy.init()
     node = rclpy.create_node("piper_board_check")

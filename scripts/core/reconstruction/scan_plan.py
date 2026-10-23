@@ -31,7 +31,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS_ROOT = PROJECT_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_ROOT))
 
-from common import config, scene_config  # noqa: E402
+from common import config  # noqa: E402
+from common.cli import add_object_pose_arguments, apply_object_pose
 from core.reconstruction import storage  # noqa: E402
 from core.reconstruction.storage import config_object_pose, snapshot_obstacles  # noqa: E402
 from common.math_utils import quaternion_to_rotation_matrix  # noqa: E402
@@ -44,7 +45,6 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--object", required=True,
                    help="물체 이름 — 배치(씬 object_placements)와 결과 폴더를 정한다")
-    scene_config.add_cli_argument(p)
     p.add_argument("--name", default="default", help="결과 폴더 data/{object}/scan/{name}")
     p.add_argument("--roi-center", type=float, nargs=3, metavar=("X", "Y", "Z"),
                    help="관심 영역 구의 중심 (world, m). 없으면 물체 놓는 위치(물체 pose)")
@@ -69,24 +69,13 @@ def parse_args():
                         "(Isaac 패널은 현재 자세를 넘긴다)")
     p.add_argument("--no-motion", action="store_true",
                    help="장 사이 실행 궤적(trajectory.csv)을 계획하지 않는다")
-    p.add_argument("--object-position", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
-                   help="물체 바닥 중심 (robot frame, m) — 씬 배치 대신 (Isaac 스테이지 pose)")
-    p.add_argument("--object-quat", type=float, nargs=4, default=None, metavar=("W", "X", "Y", "Z"),
-                   help="물체 회전 (w,x,y,z) — 씬 배치 대신")
+    add_object_pose_arguments(p)
     return p.parse_args()
 
 
 def main():
     args = parse_args()
-    scene_config.apply_cli(args, config)
-    config.apply_object_placement(args.object)
-    pose_source = "scene_placement"
-    if args.object_position is not None:
-        config.TARGET_OBJECT["position"] = np.asarray(args.object_position, dtype=np.float64)
-        pose_source = "cli"
-    if args.object_quat is not None:
-        config.TARGET_OBJECT["rotation"] = np.asarray(args.object_quat, dtype=np.float64)
-        pose_source = "cli"
+    pose_source = apply_object_pose(args, config, log=lambda *_: None)
     # 지지대는 물체 바닥에 맞춰 늘고 준다. planning.collision_world 는 config.OBSTACLES 를 그대로
     # 읽으므로(build_collision_world 처럼 다시 맞추지 않는다) 덮어쓴 뒤 여기서 맞춰야 한다.
     config.sync_support_to_target()

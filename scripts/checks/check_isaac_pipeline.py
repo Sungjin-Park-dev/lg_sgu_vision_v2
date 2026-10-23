@@ -146,6 +146,9 @@ if SCAN:
 if FULL:
     run("generate.on_generate (GLNS solve+verify)", w.generate.on_generate)
     wait_runners("generate", 1500)
+    # Tilt 생성(tilt_motion.py 서브프로세스) — 기준 궤적은 방금 생성된 스캔 CSV(Generate 가 base_csv_model 을 채운다)
+    run("tilt.on_generate (tilt_motion)", w.tilt.on_generate)
+    wait_runners("tilt", 900)
 print(f"[smoke] DONE — failures: {fails}", flush=True)
 try:
     sim.stop(); simulation_app.close()

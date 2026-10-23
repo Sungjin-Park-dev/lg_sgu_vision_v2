@@ -51,7 +51,8 @@ SCRIPTS_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS_ROOT))
 
 from common import config  # noqa: E402
-from common.tilt_geometry import camera_pose, tilt_legs  # noqa: E402
+from common.cli import add_object_pose_arguments, apply_object_pose
+from common.tilt_geometry import tilt_legs  # noqa: E402
 # 정의는 common 에 있다 — Isaac 앱이 cuRobo 를 끌어오지 않고 같은 함수를 쓰기 위해서다.
 from common.trajectory_csv import (  # noqa: E402,F401
     load_trajectory_meta,
@@ -91,10 +92,7 @@ def parse_args() -> argparse.Namespace:
                    help="row of that CSV to tilt around (0-based). viewpoint 행뿐 아니라 "
                         "보간·모션플래닝으로 생긴 행도 고를 수 있다")
     p.add_argument("--output", required=True, type=Path, help="output CSV path")
-    p.add_argument("--object-position", type=float, nargs=3, metavar=("X", "Y", "Z"),
-                   default=None, help="object position (robot base_link frame, m)")
-    p.add_argument("--object-quat", type=float, nargs=4, metavar=("W", "X", "Y", "Z"),
-                   default=None, help="object orientation quaternion")
+    add_object_pose_arguments(p)
     # 각도 범위. n 은 '중심 → 끝' 한쪽 방향의 샘플 수(중심 포함)이므로 leg 당 새 포즈는 n-1 개다.
     p.add_argument("--pitch-min", type=float, default=-20.0, help="downward tilt angle [deg]")
     p.add_argument("--pitch-max", type=float, default=20.0, help="upward tilt angle [deg]")
@@ -243,12 +241,8 @@ def main() -> int:
     # 충돌 게이트가 시간을 매기기 전에만 반영되면 된다. 여기가 그 앞이다.
     PT.apply_timing_cli(args)
 
-    # 물체 배치: 기본값 → CLI override (plan_move.py / solve.py 와 같은 관례).
-    config.apply_object_placement(args.object)
-    if args.object_position is not None:
-        config.TARGET_OBJECT["position"] = np.array(args.object_position, dtype=np.float64)
-    if args.object_quat is not None:
-        config.TARGET_OBJECT["rotation"] = np.array(args.object_quat, dtype=np.float64)
+    # 물체 배치: 씬 → 배치 → CLI override (다른 core CLI 와 같은 순서).
+    apply_object_pose(args, config, log=lambda *_: None)
 
     # 궤적 옆 npz meta 가 작업거리와 물체 배치를 갖고 있다 — 그 궤적이 계획된 바로 그 조건.
     # CLI override 가 있으면 그쪽이 이긴다(호출자가 살아있는 기즈모 pose 를 줄 수 있다).

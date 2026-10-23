@@ -27,8 +27,8 @@ from scipy.spatial.transform import Rotation
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from core.realscan.capture import rigid, transform  # noqa: E402
-from core.realscan.piper import JOINT_NAMES, PiperFK  # noqa: E402
+from core.realscan.capture import rigid  # noqa: E402
+from core.realscan.piper import JOINT_NAMES, PiperFK, load_rig  # noqa: E402
 from core.reconstruction.sensor import look_at  # noqa: E402
 
 BOARD_M = (0.12, 0.10)                         # 6×5칸 × 20mm — 보드 좌표 원점은 바깥 모서리
@@ -239,12 +239,10 @@ def main():
     args = p.parse_args()
 
     import yaml
-    cfg = yaml.safe_load(Path(args.config).read_text())
-    cal = yaml.safe_load(Path(args.calibration).read_text())
-    fk = PiperFK(ROOT / cfg["urdf"], cfg["base_frame"], cfg["tool_frame"])
+    rig = load_rig(args.config, args.calibration)
+    cal, fk = rig.cal, rig.fk
     ffk = FastFK(fk)
-    X = transform(cal["tool_T_color"])
-    B = transform(cal["base_T_board"])
+    X, B = rig.tool_T_color, rig.base_T_board
     K = np.asarray(cal["identity"]["color"]["K"], dtype=float)
     size = (int(cal["identity"]["color"]["width"]), int(cal["identity"]["color"]["height"]))
     centre = B[:3, :3] @ [BOARD_M[0] / 2, BOARD_M[1] / 2, 0] + B[:3, 3]
