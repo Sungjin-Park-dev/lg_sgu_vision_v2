@@ -34,9 +34,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import re
 import shutil
 import sys
 import time
@@ -55,9 +53,7 @@ from common import scene_config  # noqa: E402
 from common import speed_model as _speed  # noqa: E402
 from common.data_paths import discover_objects  # noqa: E402
 from common.trajectory_csv import load_trajectory_csv  # noqa: E402
-from core.glns.commands import (  # noqa: E402  (numpy·cuRobo 없음 — Isaac 파이썬에서 안전)
-    IkCandidateOptions, check_ik_command, shell_chain, solve_command, verify_command,
-)
+from core.glns.commands import shell_chain, solve_command, verify_command  # noqa: E402  (numpy·cuRobo 없음)
 from ui.runner import SubprocessRunner  # noqa: E402
 from ui.isaac.constants import (  # noqa: E402
     CSV_PATH_RE,
@@ -68,23 +64,22 @@ from ui.isaac.constants import (  # noqa: E402
     MOVE_PLAN_OBJ_POS_TOL_M,
     MOVE_PLAN_OBJ_QUAT_TOL,
     MOVE_PLAN_STALE_TOL_RAD,
-    VIEWPOINTS_ROOT_PRIM,
     _SCENE_PRIM_NAME_RE,
 )
 from ui.isaac.panels.camera import CameraPanel  # noqa: E402
+from ui.isaac.panels.ik import IkPanel  # noqa: E402
 from ui.isaac.panels.object import ObjectPanel  # noqa: E402
 from ui.isaac.panels.scan import ScanPanel  # noqa: E402
 from ui.isaac.panels.tilt import TiltPanel  # noqa: E402
 
 # 관절 이름·IK 상수·quaternion 유틸은 common 이 소유한다(numpy 만 — Isaac 번들 파이썬에서
 # cuRobo 없이 import 된다). 예전에는 "settings.py 와 맞춰야 함" 복사본이 여기 있었다.
-from common.robot import CANDIDATE_DEDUP_RAD, IK_RANDOM_SEED, JOINT_NAMES  # noqa: E402
+from common.robot import JOINT_NAMES  # noqa: E402
 
 # Motion Speed 의 결합 모델은 common/speed_model.py 에 있다(앱과 settings.py 기본값이 공유).
 # 배율 둘: 스캔 배율 → EE 선·각속도(보간 구간), 이동 배율 → 관절 속도·가속도 배율(플래닝
 # 구간; MoveIt 과 같은 joint_limits.yaml, 같은 scaling factor 의미). 여기서는 값을 적지 않는다.
 
-IK_H5_PATH_RE = re.compile(r"IK_SOLUTIONS_H5 (\S+)")      # check_ik.py 가 저장 경로를 찍는 줄
 # UI 가 아닌 Isaac 런타임 조각은 core/isaac 이 든다(ghost·preview·executor·graph).
 from core.isaac.executor import IsaacArticulationExecutor  # noqa: E402
 from core.isaac.ghost import GhostJoint, spawn_preview_ghost  # noqa: E402
@@ -135,7 +130,7 @@ class PipelineWindow:
         self.camera = CameraPanel(self)
 
         self._gen_runner = SubprocessRunner()
-        self._ik_runner = SubprocessRunner()
+        self.ik = IkPanel(self)                # Solve IK — 자기 러너를 든다
         self._pub_runner = SubprocessRunner()
         self._ctrl_runner = SubprocessRunner()   # Cancel 버튼의 goal 취소 (ros2 service call)
         # Viewpoint Studio(브라우저 앱)는 이 앱과 독립적인 별개 프로그램이다 — 스테이지도
@@ -184,8 +179,6 @@ class PipelineWindow:
         self._btn_move_return = None
         self._plan_status_label: Optional["ui.Label"] = None
         self._btn_cancel_gen = None
-        self._btn_check_ik = None
-        self._btn_cancel_ik = None
         self._btn_publish = None
         self._publish_ready_label = None
         # (csv 경로, mtime_ns, 첫 행) — 매 프레임 CSV 를 다시 읽지 않기 위한 캐시.
@@ -260,7 +253,7 @@ class PipelineWindow:
                     self.scan.build()
                     # IK 는 궤적 생성과 다른 단계다 — 산출물(ik/{N}/*.h5)이 따로 남고
                     # 여러 번의 Generate 가 그걸 재사용한다. 그래서 패널도 따로 둔다.
-                    self._build_panel_solve_ik()
+                    self.ik.build()
                     # 생성기 셋(스캔/tilt/Plan to Start·HOME)이 공유하는 값이라 어느 한
                     # 생성기 밑에 넣을 수 없다. 무엇을 굽는지 정하는 값이므로 Generate 위다.
                     self._build_panel_speed()
@@ -603,12 +596,12 @@ class PipelineWindow:
         # Unified labels across sim/real (sim naming is the standard). "Move to Start" 는
         # 스캔·틸트 공용이다 — 두 궤적이 같은 CSV 칸을 쓰므로 하는 일이 정확히 같다.
         # _pub_runner 항이 빠져 있어 real 이동 중에 버튼이 되살아났다(기존 버그).
-        # _ik_runner·스캔도 같은 이유로 넣는다 — 빠져 있으면 0.25 s 마다 이 함수가 그 작업 도중에
+        # IK 러너·스캔도 같은 이유로 넣는다 — 빠져 있으면 0.25 s 마다 이 함수가 그 작업 도중에
         # Plan/Move 를 되살린다.
         idle = (
             self._pipeline_mode == "inspection" and not self._gen_runner.running
             and not self._sim_executor.running and not self._pub_runner.running
-            and not self._ik_runner.running and not self.scan.running
+            and not self.ik.runner.running and not self.scan.running
         )
         pending = (self._pending_move or {}).get("transition")
         for transition, plan_btn, move_btn in (
@@ -809,50 +802,6 @@ class PipelineWindow:
         self._studio_runner.terminate()
         self._append_log("[studio] stopping...")
         self._sync_studio_status()
-
-    def _build_panel_solve_ik(self):
-        """IK 후보를 풀어 data/{object}/ik/{N}/*.h5 로 저장하는 단계.
-
-        Generate 와 나눠 둔 이유: 이건 물체·viewpoint 당 한 번만 하면 되는 일이고, 산출된
-        h5 를 여러 번의 Generate 가 재사용한다. **단, 재사용은 아래 옵션이 그대로일 때만
-        일어난다** — 값이 바뀌면 Generate 가 IK 를 다시 푼다(_ik_options 가 같은
-        값을 solve.py 에 그대로 넘긴다).
-        """
-        ui = self._ui
-        frame = ui.CollapsableFrame("Solve IK", height=0, collapsed=False)
-        self._inspection_frames.append(frame)
-        with frame:
-            with ui.VStack(spacing=4):
-                # viewpoint h5 는 위 "Load Object & Viewpoints" 에서 고른 것(_h5_path_model)을
-                # 그대로 입력으로 쓴다.
-                self._fields["glns_roll_augment"] = self._checkbox_row("roll augment", True)
-                self._fields["glns_roll_step"] = self._row("    roll-step-deg", 30.0)
-                self._fields["glns_tilt_augment"] = self._checkbox_row("tilt augment", True)
-                self._fields["glns_tilt_angles"] = self._row("    tilt-angles-deg", "5 10")
-                self._fields["glns_tilt_azimuths"] = self._row("    tilt-azimuths", 8)
-                self._fields["glns_dedup"] = self._checkbox_row("dedup", True)
-                self._fields["glns_dedup_rad"] = self._row(
-                    "    dedup-rad", float(CANDIDATE_DEDUP_RAD))
-                # base 가 그 지점 쪽을 보는 IK 해만 쓴다. UR 은 손목 위치 하나에 base 해가
-                # 둘(지점을 보는 분기 / 반대쪽을 보고 팔을 베이스 위로 넘기는 분기)이라, 뒤의
-                # 분기가 뽑히면 base 가 반대쪽으로 돈다. 끄면 두 분기를 다 후보로 쓴다.
-                # (현재 base 에 가장 가까운 2π 표현으로 맞추는 것은 항상 한다 — 자세를 잃지
-                #  않는 표현 선택일 뿐이라 켜고 끌 이유가 없다.)
-                self._fields["glns_front_reach"] = self._checkbox_row(
-                    "face the viewpoint (no reach-over)", True)
-                self._fields["glns_num_seeds"] = self._row("num-seeds", 32)
-                self._fields["glns_ik_batch_size"] = self._row("ik-batch-size", 128)
-                with ui.HStack(height=28, spacing=6):
-                    self._btn_check_ik = self._lock(ui.Button(
-                        "Check and Save IK",
-                        clicked_fn=self._on_check_ik_reachability,
-                    ))
-                    self._btn_cancel_ik = self._lock(ui.Button(
-                        "Cancel IK Check", clicked_fn=self._on_cancel_ik))
-                ui.Label(
-                    "Generate Scan Motion reuses the saved IK only while these options "
-                    "stay the same; change one and it solves IK again.",
-                    height=30, word_wrap=True, style=self._DIM_WIDGET_STYLE)
 
     def _build_panel_generate(self):
         ui = self._ui
@@ -1146,146 +1095,6 @@ class PipelineWindow:
             return m.get_value_as_float()
         raise TypeError(kind)
 
-    def _ik_batch(self) -> int:
-        return max(1, int(self._get_field("glns_ik_batch_size", int)))
-
-    def _ik_options(self) -> IkCandidateOptions:
-        """Solve IK 패널의 IK 후보 옵션 — Check and Save IK 와 Generate 가 공유한다. 두 쪽이
-        같은 값을 넘겨야 저장된 IK(ik_*.h5)가 그대로 재사용된다. 토큰 조립은
-        core.glns.commands 가 한다(trajectory_studio 와 같은 함수)."""
-        # base-ref/front-reach 는 저장 IK 재사용 조건에 안 들어간다(파일은 전체 해를 담고, 둘은 읽을 때 건다).
-        base_ref = None
-        try:
-            base_ref = float(self._sim_executor.current_joints()[0])
-        except Exception as exc:  # noqa: BLE001 — 로봇 미준비면 표현 고정 없이 진행
-            self._append_log(f"[ik] no current joint state, base representation not pinned: {exc}")
-        return IkCandidateOptions(
-            roll_augment=bool(self._get_field("glns_roll_augment", bool)),
-            roll_step_deg=float(self._get_field("glns_roll_step", float)),
-            tilt_augment=bool(self._get_field("glns_tilt_augment", bool)),
-            tilt_angles_deg=tuple(float(x) for x in self._get_field("glns_tilt_angles", str).split()),
-            tilt_azimuths=max(1, int(self._get_field("glns_tilt_azimuths", int))),
-            dedup=bool(self._get_field("glns_dedup", bool)),
-            dedup_rad=float(self._get_field("glns_dedup_rad", float)),
-            num_seeds=max(1, int(self._get_field("glns_num_seeds", int))),
-            ik_seed=IK_RANDOM_SEED, base_ref=base_ref,
-            front_reach_deg=90.0 if self._get_field("glns_front_reach", bool) else None)
-
-    def _apply_ik_reachability_result(self, h5_path: str, result_path: Path):
-        if not result_path.exists():
-            self._append_log(f"[ik] result JSON not found: {result_path}")
-            return
-
-        try:
-            result = json.loads(result_path.read_text(encoding="utf-8"))
-            counts = np.array(result["success_counts"], dtype=np.int32)
-            points_local, wd_m = self.object.load_points(h5_path)
-        except Exception as e:
-            self._append_log(f"[ik] result load failed: {e}")
-            return
-
-        if len(counts) != len(points_local):
-            self._append_log(
-                f"[ik] result/viewpoint count mismatch: {len(counts)} vs {len(points_local)}"
-            )
-            return
-
-        colors = [
-            (0.05, 0.95, 0.20) if count > 0 else (1.0, 0.05, 0.02)
-            for count in counts
-        ]
-        try:
-            self.object.draw_points(points_local, colors=colors, opacity=0.95)
-        except Exception as e:
-            self._append_log(f"[ik] display failed: {e}")
-            return
-
-        reachable_count = int((counts > 0).sum())
-        total = len(counts)
-        self._append_log(
-            f"[ik] reachability displayed under {VIEWPOINTS_ROOT_PRIM}: "
-            f"{reachable_count}/{total} reachable "
-            f"({100.0 * reachable_count / max(total, 1):.1f}%), "
-            f"working distance={wd_m * 1000:.1f} mm"
-        )
-
-    def _on_check_ik_reachability(self):
-        if self._ik_runner.running:
-            self._append_log("[ik] check already running")
-            return
-
-        h5 = self._h5_path_model.get_value_as_string().strip()
-        if not h5:
-            self._append_log("[ik] pick a viewpoints .h5 first (Browse...).")
-            return
-        if not Path(h5).exists():
-            self._append_log(f"[ik] h5 not found: {h5}")
-            return
-
-        obj, n_vp = self.object.parse_h5_meta(h5)
-        if obj is None:
-            obj = (self._current_object or "").strip()
-            if not obj:
-                self._append_log(
-                    "[ik] couldn't read object from h5 path and no object is loaded."
-                )
-                return
-            self._append_log(f"[ik] couldn't read object from h5 path; using '{obj}'.")
-        if self._current_object and obj != self._current_object:
-            self._append_log(
-                f"[ik] WARNING: h5 object '{obj}' != loaded scene object "
-                f"'{self._current_object}'. IK/collision mesh uses '{obj}'."
-            )
-
-        pose = self.object.read_world_pose()
-        if pose is None:
-            self._append_log(
-                "[ik] no target object on stage - pick one in the Object dropdown "
-                "and click 'Load Object' first."
-            )
-            return
-        pos_robot, quat_wxyz = pose
-
-        result_path = Path("/tmp") / (
-            f"isaac_pipeline_ik_{os.getpid()}_{int(time.time() * 1000)}.json"
-        )
-        # 색칠용 JSON 은 임시. IK 후보는 data/{object}/ik/{N}/ 에 옵션(roll/tilt/dedup)별
-        # 파일로 저장되고(check_ik 가 경로를 정한다), Generate 가 같은 옵션·물체 pose 면 재사용한다.
-        cmd = check_ik_command(
-            object_name=obj, viewpoints_h5=h5, scene=self._scene,
-            object_position=pos_robot, object_quat_wxyz=quat_wxyz, ik=self._ik_options(),
-            batch_size=self._ik_batch(), output_h5=result_path, num_viewpoints=n_vp, uv=self._uv)
-
-        self._set_busy(self._btn_cancel_ik)
-        self._append_log("[ik] $ " + " ".join(cmd))
-
-        def on_line(line: str):
-            self._append_log(line)
-            m = IK_H5_PATH_RE.search(line)
-            if m:
-                saved = m.group(1)
-                if not Path(saved).is_absolute():
-                    saved = str(PROJECT_ROOT / saved)
-                # 방금 푼 해가 다음 Generate 의 입력이 되는 것이 자연스럽다. 이전 선택은 덮는다 —
-                # 새로 풀었다는 것은 그걸 쓰겠다는 뜻이다.
-                self._ik_h5_model.set_value(saved)
-                self._append_log(f"[ik] Generate will use: {saved}")
-
-        def on_exit(rc: int):
-            cancelled = self._ik_runner.cancelled
-            self._append_log("[ik] cancelled" if cancelled
-                             else f"[ik] exit code = {rc}")
-            self._clear_busy()
-            if rc == 0 and not cancelled:
-                self._apply_ik_reachability_result(h5, result_path)
-
-        self._ik_runner.start(cmd, cwd=PROJECT_ROOT, on_line=on_line, on_exit=on_exit)
-
-    def _on_cancel_ik(self):
-        if self._ik_runner.running:
-            self._append_log("[ik] terminating...")
-            self._ik_runner.terminate()
-
     def _on_generate(self):
         if self._gen_runner.running:
             self._append_log("[generate] already running")
@@ -1355,7 +1164,7 @@ class PipelineWindow:
         solve = solve_command(
             object_name=obj, viewpoints_h5=h5, scene=self._scene,
             object_position=pos_robot, object_quat_wxyz=quat_wxyz, hops=hops,
-            ik=self._ik_options(), ik_batch_size=self._ik_batch(), max_candidates=max_candidates,
+            ik=self.ik.options(), ik_batch_size=self.ik.batch(), max_candidates=max_candidates,
             output_h5=det_h5, ik_solutions=ik_pick, uv=self._uv)
         # 속도는 solve 가 아니라 verify 가 CSV 에 굽는다 — 여기에만 붙인다.
         verify = verify_command(
@@ -2006,7 +1815,7 @@ class PipelineWindow:
         # "렌더 한 번 뒤" 에만 불려야 한다(CaptureSession 의 계약).
         self.scan.pump()
         self._gen_runner.pump()
-        self._ik_runner.pump()
+        self.ik.pump()
         self._pub_runner.pump()
         self._ctrl_runner.pump()
         self._studio_runner.pump()
@@ -2019,7 +1828,7 @@ class PipelineWindow:
         # controller and abort the trajectory, and switching run mode (sim/real) would
         # move the ground under a job that already picked its target.
         busy = (self._pub_runner.running or self._sim_executor.running
-                or self._gen_runner.running or self._ik_runner.running
+                or self._gen_runner.running or self.ik.runner.running
                 or self.scan.running)
         if self._pipeline_combo is not None:
             self._pipeline_combo.enabled = not busy

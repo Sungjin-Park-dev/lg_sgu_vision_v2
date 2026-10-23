@@ -105,3 +105,4 @@ WAYPOINT_KIND_COLOR_UNKNOWN = 0xFF8888CC   # 라벨 없는 옛 CSV / 읽기 실�
 
 
 CSV_PATH_RE = re.compile(r"CSV saved to (\S+)")
+IK_H5_PATH_RE = re.compile(r"IK_SOLUTIONS_H5 (\S+)")      # check_ik.py 가 저장 경로를 찍는 줄

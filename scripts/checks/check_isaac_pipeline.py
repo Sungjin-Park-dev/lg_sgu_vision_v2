@@ -64,7 +64,7 @@ def run(name, fn, settle=3):
         steps(1); flush_log(name, start)
         print(f"[smoke] ✗ {name}: {type(exc).__name__}: {exc}", flush=True); traceback.print_exc(); fails.append(name)
 def wait_runners(name, timeout):
-    runners = [w._ik_runner, w._gen_runner, w._pub_runner, w.scan.runner, w._ctrl_runner]
+    runners = [w.ik.runner, w._gen_runner, w._pub_runner, w.scan.runner, w._ctrl_runner]
     t0 = time.time(); start = len(w._log_lines)
     while any(r.running for r in runners) and time.time() - t0 < timeout:
         steps(1)
@@ -100,7 +100,7 @@ w.tilt.base_csv_model.set_value(str(csv))
 run("tilt.on_toggle_fan", w.tilt.on_toggle_fan)
 run("tilt.on_highlight", w.tilt.on_highlight)
 run("tilt.on_clear_fan", w.tilt.on_clear_fan)
-run("check_ik_reachability", w._on_check_ik_reachability)
+run("ik.on_check", w.ik.on_check)
 wait_runners("check_ik", 600)
 run("plan_home_transition(approach)", lambda: w._on_plan_home_transition("approach"))
 wait_runners("plan_move", 600)

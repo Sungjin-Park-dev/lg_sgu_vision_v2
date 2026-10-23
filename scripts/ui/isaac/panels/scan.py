@@ -228,7 +228,7 @@ class ScanPanel:
         if not omni.timeline.get_timeline_interface().is_playing():
             self.w._append_log("[scan] press Play first - capture needs physics and rendering.")
             return
-        if (self.w._gen_runner.running or self.w._ik_runner.running or self.w._pub_runner.running
+        if (self.w._gen_runner.running or self.w.ik.runner.running or self.w._pub_runner.running
                 or self.w._sim_executor.running):
             self.w._append_log("[scan] another job is running - wait or cancel it first.")
             return
