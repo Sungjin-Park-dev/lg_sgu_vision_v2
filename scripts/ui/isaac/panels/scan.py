@@ -302,7 +302,7 @@ class ScanPanel:
 
         ctx = self.ctx
         self.w._preview.stop()
-        self.w._pending_move = None           # 로봇이 움직인다 — 대기 중이던 이동 계획은 낡는다
+        self.w.move.pending = None           # 로봇이 움직인다 — 대기 중이던 이동 계획은 낡는다
         self.on_hide_result()
         self._hide_overlays()
         try:

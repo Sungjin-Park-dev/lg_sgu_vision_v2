@@ -37,13 +37,21 @@ base_link, chain = ip.spawn_preview_ghost(usd_path=args.usd_path.parent / ip.GHO
                                           position=np.zeros(3), joint_order=ip.JOINT_NAMES, log=print)
 simulation_app.update()
 urctl.setup_inspection_camera(root_path=ip.GHOST_ROOT_PATH, camera_name="InspectionCameraPreview"); simulation_app.update()
-w = ip.PipelineWindow(ghost_root_prim=ip.GHOST_ROOT_PATH, base_link_path=base_link, chain=chain, real_graph_path=real_graph,
-                      default_object="sample", initial_mode="sim", sim_graph_path=sim_graph, initial_pipeline_mode="inspection",
-                      articulation_root=art, scene=cfg.ACTIVE_SCENE)
-sim.initialize_physics(); sim.play()
-w.apply_mode("sim"); w.apply_pipeline_mode("inspection")
-sim.step(render=False)
-urctl.set_start_pose(art, ip.JOINT_NAMES, cfg.ROBOT_START_STATE)
+try:
+        w = ip.PipelineWindow(ghost_root_prim=ip.GHOST_ROOT_PATH, base_link_path=base_link, chain=chain, real_graph_path=real_graph,
+                          default_object="sample", initial_mode="sim", sim_graph_path=sim_graph, initial_pipeline_mode="inspection",
+                          articulation_root=art, scene=cfg.ACTIVE_SCENE)
+except Exception as exc:   # Isaac 은 예외가 나도 exit 0 — 여기서 분명히 찍는다
+    traceback.print_exc(); print(f"[smoke] DONE — failures: ['FATAL window build: {type(exc).__name__}: {exc}']", flush=True)
+    simulation_app.close(); sys.exit(1)
+try:
+    sim.initialize_physics(); sim.play()
+    w.apply_mode("sim"); w.apply_pipeline_mode("inspection")
+    sim.step(render=False)
+    urctl.set_start_pose(art, ip.JOINT_NAMES, cfg.ROBOT_START_STATE)
+except Exception as exc:   # 모드 적용·시작 자세도 창 생성의 일부다
+    traceback.print_exc(); print(f"[smoke] DONE — failures: ['FATAL init: {type(exc).__name__}: {exc}']", flush=True)
+    simulation_app.close(); sys.exit(1)
 print("[smoke] window built; start pose set", flush=True)
 
 fails = []
@@ -80,7 +88,7 @@ h5 = ROOT / "data/sample/viewpoint/74/viewpoints_delaunay+agglomerative.h5"
 csv = ROOT / "data/sample/trajectory/74/trajectory.csv"
 run("object.on_load", w.object.on_load)
 run("object.on_read_pose", w.object.on_read_pose)
-run("log_joints", w._on_log_joints)
+run("move.on_log_joints", w.move.on_log_joints)
 w._h5_path_model.set_value(str(h5))
 run("object.on_show_viewpoints", w.object.on_show_viewpoints)
 run("camera.on_toggle_fov(preview)", lambda: w.camera.on_toggle_fov("preview"))
@@ -102,7 +110,7 @@ run("tilt.on_highlight", w.tilt.on_highlight)
 run("tilt.on_clear_fan", w.tilt.on_clear_fan)
 run("ik.on_check", w.ik.on_check)
 wait_runners("check_ik", 600)
-run("plan_home_transition(approach)", lambda: w._on_plan_home_transition("approach"))
+run("move.on_plan(approach)", lambda: w.move.on_plan("approach"))
 wait_runners("plan_move", 600)
 if SCAN:
     w._fields["scan_name"].set_value("smoke")
