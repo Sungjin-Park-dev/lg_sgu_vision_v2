@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Isaac Pipeline 스모크 — 앱과 같은 프로세스에서 PipelineWindow 를 만들고 패널 핸들러를 코드로 누른다.
+
+isaac_pipeline.py 는 자동 테스트가 없고 UI 로그(_append_log)가 omni.ui 모델에만 쌓여 바깥에서는 오류가 안
+보인다. 이 스크립트는 main() 과 같은 순서로 씬·고스트·창을 만든 뒤 패널 핸들러를 차례로 부르고, 단계마다 새
+로그 줄을 stdout 으로 뽑는다. 서브프로세스(check_ik·plan_move·--full 이면 GLNS solve+verify)는 runner 가
+끝날 때까지 sim 을 돌리며 기다린다. 산출물은 앱과 같은 자리(data/sample/ik, trajectory/74)에 스탬프 이름으로
+남는다 — 끝나면 지워도 된다. 종료코드 = 실패한 단계 수.
+
+사용 (Isaac 디스플레이 필요 — 컨테이너/Wayland 호스트는 docs/guides/troubleshooting.md):
+    DISPLAY=:0 OMNI_KIT_ACCEPT_EULA=YES PYTHONUNBUFFERED=1 \
+      uv run --no-sync scripts/checks/check_isaac_pipeline.py [--full]
+"""
+import sys, time, traceback
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import numpy as np
+from apps import isaac_pipeline as ip
+from common import config as cfg, scene_config
+urctl = ip.urctl
+
+FULL = "--full" in sys.argv
+args = ip.parse_args(["--object", "sample", "--mode", "sim", "--pipeline-mode", "inspection"])
+scene_config.apply_cli(args, cfg)
+simulation_app = urctl.start_sim(headless=False)
+from isaacsim.core.api import SimulationContext
+sim = SimulationContext(stage_units_in_meters=1.0)
+urctl.load_workcell(args.usd_path); simulation_app.update()
+urctl.load_target_object(args.object); simulation_app.update()
+art = urctl.find_articulation_root(); simulation_app.update()
+cam = urctl.setup_inspection_camera(); simulation_app.update()
+real_graph = urctl.build_real_robot_graph(art, cam); simulation_app.update()
+sim_graph = urctl.build_sim_robot_graph(art); simulation_app.update()
+base_link, chain = ip.spawn_preview_ghost(usd_path=args.usd_path.parent / ip.GHOST_USD_NAME, ghost_root=ip.GHOST_ROOT_PATH,
+                                          position=np.zeros(3), joint_order=ip.JOINT_NAMES, log=print)
+simulation_app.update()
+urctl.setup_inspection_camera(root_path=ip.GHOST_ROOT_PATH, camera_name="InspectionCameraPreview"); simulation_app.update()
+w = ip.PipelineWindow(ghost_root_prim=ip.GHOST_ROOT_PATH, base_link_path=base_link, chain=chain, real_graph_path=real_graph,
+                      default_object="sample", initial_mode="sim", sim_graph_path=sim_graph, initial_pipeline_mode="inspection",
+                      articulation_root=art, scene=cfg.ACTIVE_SCENE)
+sim.initialize_physics(); sim.play()
+w.apply_mode("sim"); w.apply_pipeline_mode("inspection")
+sim.step(render=False)
+urctl.set_start_pose(art, ip.JOINT_NAMES, cfg.ROBOT_START_STATE)
+print("[smoke] window built; start pose set", flush=True)
+
+fails = []
+def steps(n=3):
+    for _ in range(n):
+        w.pump(1/60); sim.step(render=True)
+def flush_log(tag, start):
+    for line in w._log_lines[start:]:
+        print(f"    [{tag}] {line}", flush=True)
+    return len(w._log_lines)
+def run(name, fn, settle=3):
+    start = len(w._log_lines)
+    print(f"[smoke] ▶ {name}", flush=True)
+    try:
+        r = fn(); steps(settle); flush_log(name, start)
+        print(f"[smoke] ✓ {name} → {r!r}"[:200], flush=True)
+    except Exception as exc:
+        steps(1); flush_log(name, start)
+        print(f"[smoke] ✗ {name}: {type(exc).__name__}: {exc}", flush=True); traceback.print_exc(); fails.append(name)
+def wait_runners(name, timeout):
+    runners = [w._ik_runner, w._gen_runner, w._pub_runner, w._scan_runner, w._ctrl_runner]
+    t0 = time.time(); start = len(w._log_lines)
+    while any(r.running for r in runners) and time.time() - t0 < timeout:
+        steps(1)
+        if len(w._log_lines) > start: start = flush_log(name, start)
+    steps(3); flush_log(name, start)
+    if any(r.running for r in runners):
+        print(f"[smoke] ✗ {name}: still running after {timeout}s", flush=True); fails.append(name + ":timeout")
+        for r in runners: r.terminate()
+    else:
+        print(f"[smoke] runners idle after {time.time()-t0:.0f}s", flush=True)
+
+h5 = ROOT / "data/sample/viewpoint/74/viewpoints_delaunay+agglomerative.h5"
+csv = ROOT / "data/sample/trajectory/74/trajectory.csv"
+run("load_object", w._on_load_object)
+run("read_object_pose", w._on_read_object_pose)
+run("log_joints", w._on_log_joints)
+w._h5_path_model.set_value(str(h5))
+run("show_viewpoints", w._on_show_viewpoints)
+run("toggle_fov(preview)", lambda: w._on_toggle_fov("preview"))
+run("toggle_range(preview)", lambda: w._on_toggle_range("preview"))
+run("show_collision_spheres", w._on_show_collision_spheres)
+run("clear_collision_spheres", w._on_clear_collision_spheres)
+run("scan_roi_at_placement", w._on_scan_roi_at_placement)
+run("update_scan_roi", w._on_update_scan_roi)
+run("hide_scan_roi", w._on_hide_scan_roi)
+run("show_aruco_marker", w._on_show_aruco_marker)
+run("hide_aruco_marker", w._on_hide_aruco_marker)
+w._csv_path_model.set_value(str(csv))
+run("load_preview", w._on_load_preview)
+run("play_preview", w._on_play, settle=60)
+run("stop_preview", w._on_stop)
+w._tilt_base_csv_model.set_value(str(csv))
+run("toggle_tilt_fan", w._on_toggle_tilt_fan)
+run("highlight_tilt_viewpoint", w._on_highlight_tilt_viewpoint)
+run("clear_tilt_fan", w._on_clear_tilt_fan)
+run("check_ik_reachability", w._on_check_ik_reachability)
+wait_runners("check_ik", 600)
+run("plan_home_transition(approach)", lambda: w._on_plan_home_transition("approach"))
+wait_runners("plan_move", 600)
+if FULL:
+    run("generate(GLNS solve+verify)", w._on_generate)
+    wait_runners("generate", 1500)
+print(f"[smoke] DONE — failures: {fails}", flush=True)
+try:
+    sim.stop(); simulation_app.close()
+except Exception:
+    pass
+sys.exit(len(fails))
