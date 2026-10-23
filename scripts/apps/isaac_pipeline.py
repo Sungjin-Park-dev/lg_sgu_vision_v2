@@ -170,11 +170,11 @@ def main():
         simulation_context.step(render=False)
         try:
             urctl.set_start_pose(articulation_root, JOINT_NAMES, _cfg.ROBOT_START_STATE)
-            window._append_log(
+            window.log(
                 "[start-pose] robot set to ROBOT_START_STATE "
                 f"{np.rad2deg(_cfg.ROBOT_START_STATE).round(1).tolist()} deg")
         except Exception as e:  # noqa: BLE001 — pose is cosmetic, never fatal
-            window._append_log(
+            window.log(
                 f"[start-pose] failed ({e}); robot stays at USD default")
 
     # Stop/Play handling: on each transition clear both graphs' ArticulationController
@@ -200,12 +200,12 @@ def main():
                 # Restore start pose only in sim (Isaac is the robot). In real mode
                 # the /RealRobotGraph mirror re-drives Isaac from the live /joint_states,
                 # so forcing a start pose would just fight the twin.
-                restore_pending = (window._mode == "sim")
-                window._append_log(
+                restore_pending = (window.mode == "sim")
+                window.log(
                     "[playback] resumed; cleared commands"
                     + ("; restoring start pose." if restore_pending else " (real: twin mirrors robot)."))
             else:
-                window._append_log("[playback] paused/stopped; cleared command inputs.")
+                window.log("[playback] paused/stopped; cleared command inputs.")
         was_playing = is_playing
         window.pump(dt)
         simulation_context.step(render=True)
@@ -215,7 +215,7 @@ def main():
             try:
                 urctl.set_start_pose(articulation_root, JOINT_NAMES, _cfg.ROBOT_START_STATE)
                 restore_pending = False
-                window._append_log(
+                window.log(
                     "[playback] start pose restored "
                     f"{np.rad2deg(_cfg.ROBOT_START_STATE).round(1).tolist()} deg.")
             except Exception:  # noqa: BLE001 — not ready yet; retry next frame
@@ -226,8 +226,8 @@ def main():
     if window.studio.runner.running:
         window.studio.runner.terminate()
     # 발행이 멈추면 스택의 mode_gate 가 timeout 뒤 궤적 컨트롤러를 전부 내린다(fail-safe).
-    if window._mode_pub_runner.running:
-        window._mode_pub_runner.terminate()
+    if window.mode_pub_runner.running:
+        window.mode_pub_runner.terminate()
     simulation_context.stop()
     simulation_app.close()
 

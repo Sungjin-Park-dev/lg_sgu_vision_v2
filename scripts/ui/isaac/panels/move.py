@@ -1,13 +1,13 @@
 """Move 패널 — 현재 자세에서 스캔 시작점(approach) / HOME(return) 까지의 충돌-free 이동.
 
-leg 당 두 버튼: Plan 이 plan_move.py(서브프로세스, 창의 _gen_runner)로 계획해 고스트에 올리고,
+leg 당 두 버튼: Plan 이 plan_move.py(서브프로세스, 창의 gen_runner)로 계획해 고스트에 올리고,
 Move 가 그 계획을 실행한다. 계획(pending)은 당시의 입력 전부(시작 관절·목표·물체 pose)를 담고,
 Move 는 실행 직전에 그것을 다시 유도해 비교한다 — 로봇이 움직였거나 물체가 옮겨졌으면 실행하지 않고
 계획을 버린다(실행기가 현재 자세와 CSV 첫 행 사이를 계획되지 않은 직선으로 메우기 때문).
 
-창(window)에서 쓰는 것: 위젯 헬퍼·_append_log·_set_busy/_clear_busy·_gen_runner·_uv·_scene·_mode·
-_csv_path_model(스캔 CSV 첫 행 = approach 목표)·_sim_executor·_preview·_start_csv_execution·
-_timing_cli_args·object.read_world_pose, camera(없음). 창의 _sync_mode_ui 가 sync_buttons(idle) 를 부른다.
+창(window)에서 쓰는 것: 위젯 헬퍼·log·set_busy/clear_busy·gen_runner·_uv·_scene·_mode·
+csv_path_model(스캔 CSV 첫 행 = approach 목표)·executor·player·_start_csv_execution·
+_timing_cli_args·object.read_world_pose, camera(없음). 창의 sync_mode_ui 가 sync_buttons(idle) 를 부른다.
 """
 
 from __future__ import annotations
@@ -38,31 +38,31 @@ class MovePanel:
 
     def build(self):
         """Execute 패널 안 — Plan/Move to Start, Plan/Move to HOME, Log Joints, 계획 상태 한 줄."""
-        ui = self.w._ui
+        ui = self.w.ui
         # 이동은 leg 당 두 버튼이다: 왼쪽 Plan 이 계획해 고스트에 올리고, 오른쪽
         # Move 가 그 계획을 실행한다. Move 는 계획이 없으면 눌리지 않는다
-        # (_sync_mode_ui) — 미리보기 없이 로봇이 움직이는 일이 없다.
+        # (sync_mode_ui) — 미리보기 없이 로봇이 움직이는 일이 없다.
         with ui.HStack(height=28, spacing=6):
-            self.btn_plan_approach = self.w._lock(ui.Button(
+            self.btn_plan_approach = self.w.lock(ui.Button(
                 HOME_TRANSITIONS["approach"]["plan"],
                 clicked_fn=lambda: self.on_plan("approach")))
-            self.btn_move_approach = self.w._lock(ui.Button(
+            self.btn_move_approach = self.w.lock(ui.Button(
                 HOME_TRANSITIONS["approach"]["move"],
                 clicked_fn=lambda: self.on_move("approach")))
             # 이 줄에 Log Joints 를 둔 이유: 이 버튼들이 모두 '지금 로봇이 있는
             # 자리'를 입력으로 쓴다. 계획은 그 값에서 출발하고, Log Joints 는 그
             # 값을 보여준다 — 어디로 갈지 정하기 전에 어디에 있는지 읽는 자리.
-            self.w._lock(ui.Button(
+            self.w.lock(ui.Button(
                 "Log Joints", width=100, clicked_fn=self.on_log_joints))
         with ui.HStack(height=28, spacing=6):
-            self.btn_plan_return = self.w._lock(ui.Button(
+            self.btn_plan_return = self.w.lock(ui.Button(
                 HOME_TRANSITIONS["return"]["plan"],
                 clicked_fn=lambda: self.on_plan("return")))
-            self.btn_move_return = self.w._lock(ui.Button(
+            self.btn_move_return = self.w.lock(ui.Button(
                 HOME_TRANSITIONS["return"]["move"],
                 clicked_fn=lambda: self.on_move("return")))
             ui.Label("", width=100)   # Log Joints 자리 — 두 줄의 버튼 폭을 맞춘다
-        # 계획이 생기기 전에는 눌리지 않는다. 이후로는 _sync_mode_ui 가 관리한다.
+        # 계획이 생기기 전에는 눌리지 않는다. 이후로는 sync_mode_ui 가 관리한다.
         self.btn_move_approach.enabled = False
         self.btn_move_return.enabled = False
         self.status_label = ui.Label("", height=20)
@@ -113,20 +113,20 @@ class MovePanel:
         GLNS 결과 h5 에 기대지 않으므로 DP 궤적 CSV 에서도 그대로 동작한다.
 
         순수 조회라 두 번 불러도 안전하다 — Plan 이 목표를 정할 때 한 번, Move 가 실행 직전
-        "그때와 같은 목표인가" 를 확인할 때 한 번(_pending_move_ready).
+        "그때와 같은 목표인가" 를 확인할 때 한 번(move._pending_ready).
         """
         from common import config as _config
 
-        csv = self.w._csv_path_model.get_value_as_string().strip()
+        csv = self.w.csv_path_model.get_value_as_string().strip()
         if transition == "approach":
             if not csv or not Path(csv).exists():
-                self.w._append_log(f"[home] scan CSV not found: {csv!r}")
+                self.w.log(f"[home] scan CSV not found: {csv!r}")
                 return None
             try:
                 solutions, _times = load_trajectory_csv(csv)
                 target_q = np.asarray(solutions[0], dtype=np.float64)
             except Exception as exc:  # noqa: BLE001
-                self.w._append_log(f"[home] scan CSV load failed: {exc}")
+                self.w.log(f"[home] scan CSV load failed: {exc}")
                 return None
         else:
             target_q = np.asarray(_config.ROBOT_START_STATE, dtype=np.float64)
@@ -139,7 +139,7 @@ class MovePanel:
         name = f"{role}_{_config.run_stamp()}.csv"
         if csv and Path(csv).parent.is_dir():
             return target_q, Path(csv).parent / name
-        _, n_vp = self.w.object.parse_h5_meta(self.w._h5_path_model.get_value_as_string().strip())
+        _, n_vp = self.w.object.parse_h5_meta(self.w.h5_path_model.get_value_as_string().strip())
         if n_vp is not None:
             return target_q, _config.get_trajectory_path(obj, n_vp, filename=name)
         return target_q, _config.DATA_ROOT / obj / "trajectory" / name
@@ -154,13 +154,13 @@ class MovePanel:
         from common import config as _config
 
         try:
-            q = self.w._sim_executor.current_joints()
+            q = self.w.executor.current_joints()
         except Exception as exc:  # noqa: BLE001 — 로봇 미로드 / 시뮬 정지 / real 미러 부재
-            self.w._append_log(f"[joints] could not read the current joint state: {exc}")
+            self.w.log(f"[joints] could not read the current joint state: {exc}")
             return
 
         deg = np.rad2deg(q)
-        source = ("Isaac articulation (sim = the robot)" if self.w._mode == "sim"
+        source = ("Isaac articulation (sim = the robot)" if self.w.mode == "sim"
                   else "real robot, mirrored into Isaac by /RealRobotGraph")
         home = np.asarray(_config.ROBOT_START_STATE, dtype=np.float64)
         home_gap_deg = float(np.max(np.abs(np.rad2deg(q - home))))
@@ -177,7 +177,7 @@ class MovePanel:
         # _plan_move 의 argparse 음수 휴리스틱 주석 참고.
         lines.append("[joints] publish.py --joint-target="
                      + repr(",".join(f"{v:.6f}" for v in q)))
-        self.w._append_log("\n".join(lines))
+        self.w.log("\n".join(lines))
 
     def on_plan(self, transition: str):
         """HOME↔스캔시작을 **충돌-free 로 계획해 고스트에 올린다** — 실행하지는 않는다.
@@ -187,9 +187,9 @@ class MovePanel:
         (IsaacArticulationExecutor.start / publish.build_interpolated_points). 시작점이 곧
         현재 자세면 그 구간이 아예 생기지 않아 전 구간이 계획된 이동이 된다.
 
-        계획은 _pending_move 에 남고 고스트로 재생된다. 실제로 움직이는 것은 짝이 되는
-        Move 버튼(_on_move_home_transition)이다 — 사람이 궤적을 보고 승인하는 자리.
-        _gen_runner 를 쓰므로 계획 중 버튼 비활성화와 Cancel 이 그대로 적용된다.
+        계획은 move.pending 에 남고 고스트로 재생된다. 실제로 움직이는 것은 짝이 되는
+        Move 버튼(move.on_move)이다 — 사람이 궤적을 보고 승인하는 자리.
+        gen_runner 를 쓰므로 계획 중 버튼 비활성화와 Cancel 이 그대로 적용된다.
         """
         if transition not in HOME_TRANSITIONS:
             raise ValueError(f"unknown HOME transition: {transition}")
@@ -210,38 +210,38 @@ class MovePanel:
         """대기 중인 계획을 실행한다 — 계획이 없거나 낡았으면 움직이지 않는다.
 
         계획 시점과 실행 시점 사이에 로봇이나 씬이 바뀌었을 수 있다. 그 확인은
-        _pending_move_ready 가 한다(무효화 훅 대신 지연 검증을 쓰는 이유는 거기 주석 참고).
+        move._pending_ready 가 한다(무효화 훅 대신 지연 검증을 쓰는 이유는 거기 주석 참고).
         """
         if transition not in HOME_TRANSITIONS:
             raise ValueError(f"unknown HOME transition: {transition}")
-        if (self.w._gen_runner.running or self.w._sim_executor.running
-                or self.w._pub_runner.running):
-            self.w._append_log("[home] a plan or move is already running")
+        if (self.w.gen_runner.running or self.w.executor.running
+                or self.w.pub_runner.running):
+            self.w.log("[home] a plan or move is already running")
             return
 
         pending = self._pending_ready(transition)
         if pending is None:
-            self.w._sync_mode_ui()        # 계획이 버려졌으면 Move 버튼도 같이 회색으로
+            self.w.sync_mode_ui()        # 계획이 버려졌으면 Move 버튼도 같이 회색으로
             return
         label = pending["label"]
 
         # 고스트는 계획을 보여주는 물건이다 — 진짜 로봇이 그 길을 가는 동안 둘이 겹쳐 보이면
-        # 어느 쪽이 실물인지 헷갈린다 (_on_execute 와 같은 처리).
-        if self.w._preview.loaded:
-            self.w._preview.stop()
-        self.w._set_busy(self.w.execute.btn_cancel)
+        # 어느 쪽이 실물인지 헷갈린다 (execute.on_execute 와 같은 처리).
+        if self.w.player.loaded:
+            self.w.player.stop()
+        self.w.set_busy(self.w.execute.btn_cancel)
 
         def finished(rc: int):
             # 계획은 한 번 쓰면 끝이다. 이동이 끝난 시점의 자세는 계획의 시작점이 아니므로
             # 그대로 두면 다음 클릭이 곧바로 stale 로 걸린다 — 애초에 지운다.
             self.pending = None
-            self.w._append_log(f"[home] {label} exit code = {rc}")
-            self.w._clear_busy()
+            self.w.log(f"[home] {label} exit code = {rc}")
+            self.w.clear_busy()
 
-        self.w._append_log(f"[home] {label}: executing the planned route {pending['csv']}")
+        self.w.log(f"[home] {label}: executing the planned route {pending['csv']}")
         if not self.w.execute.start_csv_execution(str(pending["csv"]), tag="home",
                                          on_done=finished):
-            self.w._clear_busy()
+            self.w.clear_busy()
 
     def _pending_ready(self, transition: str):
         """대기 중인 계획이 지금도 유효하면 그 dict 를, 아니면 None(계획을 버린다).
@@ -259,13 +259,13 @@ class MovePanel:
         labels = HOME_TRANSITIONS[transition]
 
         def reject(reason: str):
-            self.w._append_log(f"[home] {labels['move']}: {reason}")
+            self.w.log(f"[home] {labels['move']}: {reason}")
             self.pending = None
             return None
 
         # (1) 그 leg 의 계획이 있는가
         if pending is None or pending["transition"] != transition:
-            self.w._append_log(
+            self.w.log(
                 f"[home] {labels['move']}: no planned route - press "
                 f"\"{labels['plan']}\" first.")
             return None
@@ -274,7 +274,7 @@ class MovePanel:
             return reject(f"the planned CSV is gone ({pending['csv']}) - re-plan.")
         # (3) 로봇이 계획의 시작점에 그대로 있는가
         try:
-            current_q = self.w._sim_executor.current_joints()
+            current_q = self.w.executor.current_joints()
         except Exception as exc:  # noqa: BLE001 — 로봇/스테이지 미준비
             return reject(f"could not read the current joint state: {exc}")
         gap = float(np.max(np.abs(current_q - pending["start_q"])))
@@ -290,10 +290,10 @@ class MovePanel:
             return reject(
                 f"the {labels['goal']} target changed since planning - re-plan.")
         # (5) 충돌 세계가 그대로인가 — 같은 물체가, 같은 자리에.
-        if (self.w._current_object or "").strip() != pending["object"]:
+        if (self.w.current_object or "").strip() != pending["object"]:
             return reject(
                 f"the loaded object changed ({pending['object']} -> "
-                f"{self.w._current_object}) - re-plan.")
+                f"{self.w.current_object}) - re-plan.")
         pose = self.w.object.read_world_pose()
         if pose is None:
             return reject("the target object is gone from the stage - re-plan.")
@@ -312,14 +312,14 @@ class MovePanel:
         충돌 세계는 스테이지의 살아있는 물체 pose 로 만든다(_on_generate 와 같은 관례).
         물체를 먼저 확정한다 — 계획의 입력이자 산출물이 놓일 자리를 정한다.
         """
-        if (self.w._gen_runner.running or self.w._sim_executor.running
-                or self.w._pub_runner.running):
-            self.w._append_log(f"[{tag}] a plan or move is already running")
+        if (self.w.gen_runner.running or self.w.executor.running
+                or self.w.pub_runner.running):
+            self.w.log(f"[{tag}] a plan or move is already running")
             return None
-        obj = (self.w._current_object or "").strip()
+        obj = (self.w.current_object or "").strip()
         pose = self.w.object.read_world_pose()
         if not obj or pose is None:
-            self.w._append_log(
+            self.w.log(
                 f"[{tag}] no target object on stage - cannot build the collision world. "
                 "Load an object first, then retry.")
             return None
@@ -329,45 +329,45 @@ class MovePanel:
                    target_q, out_csv):
         """현재 자세 → target_q 를 계획해 **고스트에 올린다**. 실행은 Move 버튼이 한다.
 
-        성공하면 계획의 입력 전부를 _pending_move 에 남긴다 — 실행 직전에 그것들이 아직
-        유효한지 다시 확인하기 위해서다(_pending_move_ready).
-        _gen_runner 를 쓰므로 계획 중 버튼 비활성화와 Cancel 이 그대로 적용된다.
+        성공하면 계획의 입력 전부를 move.pending 에 남긴다 — 실행 직전에 그것들이 아직
+        유효한지 다시 확인하기 위해서다(move._pending_ready).
+        gen_runner 를 쓰므로 계획 중 버튼 비활성화와 Cancel 이 그대로 적용된다.
         """
         labels = HOME_TRANSITIONS[transition]
         try:
-            current_q = self.w._sim_executor.current_joints()
+            current_q = self.w.executor.current_joints()
         except Exception as exc:  # noqa: BLE001 — 로봇/스테이지 미준비
-            self.w._append_log(f"[{tag}] could not read the current joint state: {exc}")
+            self.w.log(f"[{tag}] could not read the current joint state: {exc}")
             return
 
         # 새 계획을 세우는 순간 옛 계획은 무효다 — 고스트에 남은 옛 궤적과 Move 버튼을
         # 함께 거둔다. 실패로 끝나도 이 상태(계획 없음)가 정답이다.
         self.pending = None
-        if self.w._preview.loaded:
-            self.w._preview.stop()
+        if self.w.player.loaded:
+            self.w.player.stop()
         # 계획 중에도 Execute 패널의 Cancel 을 살려둔다 — 사용자가 누른 버튼(Plan to Start
         # 등)과 같은 패널이라 어디를 눌러야 멈추는지 찾을 필요가 없다. 어느 러너를 멈출지는
         # _on_cancel_execute 가 단계를 보고 고른다.
-        self.w._set_busy(self.w.execute.btn_cancel)
+        self.w.set_busy(self.w.execute.btn_cancel)
 
         def on_planned(rc: int):
-            if self.w._gen_runner.cancelled:
-                self.w._append_log(f"[{tag}] {labels['plan']}: planning cancelled.")
-                self.w._clear_busy()
+            if self.w.gen_runner.cancelled:
+                self.w.log(f"[{tag}] {labels['plan']}: planning cancelled.")
+                self.w.clear_busy()
                 return
-            self.w._append_log(f"[{tag}] plan exit code = {rc}")
+            self.w.log(f"[{tag}] plan exit code = {rc}")
             if rc != 0 or not out_csv.exists():
-                self.w._append_log(
+                self.w.log(
                     f"[{tag}] {labels['plan']}: no collision-free route.")
-                self.w._clear_busy()
+                self.w.clear_busy()
                 return
             # 시작점은 요청에 쓴 current_q 가 아니라 **산출된 CSV 의 첫 행**으로 잡는다.
             # resample 로 미세하게 달라질 수 있고, 실행기가 실제로 보는 값이 그쪽이다.
             try:
                 solutions, times = load_trajectory_csv(str(out_csv))
             except Exception as exc:  # noqa: BLE001 — 산출물이 깨졌다
-                self.w._append_log(f"[{tag}] planned CSV load failed: {exc}")
-                self.w._clear_busy()
+                self.w.log(f"[{tag}] planned CSV load failed: {exc}")
+                self.w.clear_busy()
                 return
             duration = float(times[-1] - times[0])
             self.pending = {
@@ -389,18 +389,18 @@ class MovePanel:
             # 굴려준다. 한 번 재생하고 멈춘다 — 다시 보려면 Preview 패널의 Play.
             # (스캔 궤적을 올리는 _on_generate 는 그대로 둔다. 수십 초~몇 분짜리라
             #  자동 재생이 거슬린다.)
-            if self.w._preview.load(str(out_csv)):
+            if self.w.player.load(str(out_csv)):
                 self.w.preview.update_slider_bounds()
                 self.w.preview.refresh_status()
-                self.w._preview.play()
-            self.w._append_log(
+                self.w.player.play()
+            self.w.log(
                 f"[{tag}] {labels['plan']}: {len(solutions)} wp, {duration:.2f} s "
                 f"-> {out_csv}")
-            self.w._append_log(
+            self.w.log(
                 f"[{tag}] playing the plan on the ghost - replay with Play in \"Preview "
                 f"in Simulation\", then \"{labels['move']}\" to run it for real. "
                 "(The CSV path field still points at the scan trajectory.)")
-            self.w._clear_busy()
+            self.w.clear_busy()
 
         # NB: --from/to-joints 는 =<v> (공백 아님). 관절 문자열은 첫 값이 음수면 '-1.5,...'
         # 로 시작하는데, argparse 의 음수 휴리스틱은 순수 숫자 하나("-1.5")만 값으로 봐주고
@@ -408,9 +408,9 @@ class MovePanel:
         # 값이라 언제든 걸린다. publish.py --joint-target 도 같은 이유로 = 형태다.
         # (--object-position/quat 은 값이 하나씩 떨어져 있어 휴리스틱에 걸린다 — 공백 유지.)
         shell = (
-            f"{self.w._uv} run --no-sync scripts/core/trajectory/plan_move.py "
+            f"{self.w.uv} run --no-sync scripts/core/trajectory/plan_move.py "
             f"--object {obj!r} "
-            f"--scene {self.w._scene!r} "
+            f"--scene {self.w.scene_name!r} "
             f"--object-position {' '.join(f'{v:.6f}' for v in pos_robot)} "
             f"--object-quat {' '.join(f'{v:.6f}' for v in quat_wxyz)} "
             f"--from-joints={','.join(f'{v:.6f}' for v in current_q)!r} "
@@ -418,12 +418,12 @@ class MovePanel:
             f"{self.w.speed.cli_args()} "
             f"--output {str(out_csv)!r}"
         )
-        self.w._append_log(
+        self.w.log(
             f"[{tag}] {labels['plan']}: planning a collision-free route from the "
             f"current pose to the {labels['goal']}...")
-        self.w._append_log(f"[{tag}] $ " + shell)
-        self.w._gen_runner.start(["bash", "-c", shell], cwd=PROJECT_ROOT,
-                               on_line=self.w._append_log, on_exit=on_planned)
+        self.w.log(f"[{tag}] $ " + shell)
+        self.w.gen_runner.start(["bash", "-c", shell], cwd=PROJECT_ROOT,
+                               on_line=self.w.log, on_exit=on_planned)
 
     # ------------------------------------------------------------------
     # Tilt panel callbacks

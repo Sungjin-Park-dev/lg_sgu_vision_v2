@@ -230,10 +230,6 @@ class ViewpointEntry:
     n: int
 
 
-discover_objects = data_paths.discover_objects
-discover_meshes = data_paths.discover_meshes
-
-
 def discover_viewpoints(data_root: Path, object_name: str) -> list[ViewpointEntry]:
     """data/{object}/viewpoint/*/viewpoints*.h5 + 점 개수(h5 를 열어 센다)."""
     return [_make_entry(path, object_name, label)
@@ -723,7 +719,7 @@ class Studio:
 
     def _refresh_mesh_options(self) -> None:
         """물체의 메시 파일 목록을 다시 훑는다. 선택은 source.obj(맨 앞)로 되돌린다."""
-        found = discover_meshes(self.data_root, self.object_dd.value)
+        found = data_paths.discover_meshes(self.data_root, self.object_dd.value)
         self._meshes = {p.name: p for p in found}
         options = list(self._meshes) or ["source.obj"]
         self.dd_mesh.options = options
@@ -1401,7 +1397,7 @@ def main() -> int:
     # 씬을 먼저 — 물체 배치(rotation)가 bottom-filter 판정에 쓰인다.
     scene_config.apply_cli(args, config)
     data_root = args.data_root.resolve()
-    objects = discover_objects(data_root)
+    objects = data_paths.discover_objects(data_root)
     if not objects:
         raise SystemExit(f"No objects with mesh/source.obj under {data_root}")
     initial = args.object if args.object in objects else objects[0]

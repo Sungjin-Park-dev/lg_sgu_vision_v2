@@ -9,8 +9,8 @@
   충돌 구    cuRobo 로봇 yml 의 collision sphere 를 링크 아래 그린다(camera_link 포함)
   뷰포트     검사 카메라 뷰포트를 정사각으로 유지하고 카메라 prim 을 마우스 조작에서 잠근다
 
-창(window)에서 쓰는 것: _ui·_fields·_lock·_lock_view_only·_num_field·_append_log·_DIM_WIDGET_STYLE·
-_real_graph_path(렌더 프로덕트 해상도)·_current_object. build_view_ui(key) 는 Preview/Execute 패널이
+창(window)에서 쓰는 것: _ui·_fields·_lock·lock_view_only·_num_field·log·_DIM_WIDGET_STYLE·
+real_graph_path(렌더 프로덕트 해상도)·current_object. build_view_ui(key) 는 Preview/Execute 패널이
 자기 폴더 안에서 부른다(key = "preview" | "execute").
 """
 
@@ -87,7 +87,7 @@ class CameraPanel:
     def _make_target(self, key, camera_name, root_path):
         """Per-camera state incl. its OWN spec models (UI 입력값은 카메라별 분리; 기본값만
         공유 default 에서 시작). 편집하면 이 카메라만 갱신한다(_on_camera_spec_changed(key))."""
-        ui = self.w._ui
+        import omni.ui as ui          # 생성자에서 불린다 — 창의 ui 를 기다리지 않는다
         d = self.spec_default
         t = {
             "key": key,
@@ -111,26 +111,26 @@ class CameraPanel:
         """카메라별 스펙 입력 + 시각화 토글. 입력값은 이 카메라만의 모델(분리, 테스트용),
         Reset 은 공유 default(로드된 뷰포인트 값)로 되돌린다.
 
-        이 줄 전체가 _lock_view_only 다 — 긴 작업 중에도 살아 있다. 스펙 칸까지 포함하는
+        이 줄 전체가 lock_view_only 다 — 긴 작업 중에도 살아 있다. 스펙 칸까지 포함하는
         이유: 토글만 살려두고 값을 못 고치면 반쪽이다(화각을 바꿔가며 보는 게 목적이다).
         스펙 편집은 USD 카메라의 intrinsic 과 화면의 선만 바꾸고, 이미 만들어진 궤적이나
         도는 중인 작업에는 닿지 않는다.
         """
-        ui = self.w._ui
+        ui = self.w.ui
         t = self.targets[key]
         with ui.HStack(height=22, spacing=6):
             ui.Label("FOV W", width=44)
-            self.w._lock_view_only(ui.FloatField(model=t["fov_w"], width=60))
+            self.w.lock_view_only(ui.FloatField(model=t["fov_w"], width=60))
             ui.Label("FOV H", width=44)
-            self.w._lock_view_only(ui.FloatField(model=t["fov_h"], width=60))
+            self.w.lock_view_only(ui.FloatField(model=t["fov_h"], width=60))
             ui.Label("WD", width=24)
-            self.w._lock_view_only(ui.FloatField(model=t["wd"], width=60))
-            self.w._lock_view_only(ui.Button(
+            self.w.lock_view_only(ui.FloatField(model=t["wd"], width=60))
+            self.w.lock_view_only(ui.Button(
                 "Reset", width=64, clicked_fn=lambda k=key: self._on_reset_camera_spec(k)))
         with ui.HStack(height=28, spacing=6):
-            t["btn_fov"] = self.w._lock_view_only(ui.Button(
+            t["btn_fov"] = self.w.lock_view_only(ui.Button(
                 "Show FOV", clicked_fn=lambda k=key: self.on_toggle_fov(k)))
-            t["btn_range"] = self.w._lock_view_only(ui.Button(
+            t["btn_range"] = self.w.lock_view_only(ui.Button(
                 "Show Camera Range", clicked_fn=lambda k=key: self.on_toggle_range(k)))
 
     def _find_camera_prim(self, stage, key):
@@ -200,7 +200,7 @@ class CameraPanel:
         rays. Runs every frame; a no-op once square, re-squares on resize."""
         wins = self._get_viewport_windows()
         if verbose and not wins:
-            self.w._append_log("[cam] no viewport windows found (API unavailable)")
+            self.w.log("[cam] no viewport windows found (API unavailable)")
         for win in wins:
             vp = getattr(win, "viewport_api", None)
             if vp is None:
@@ -211,7 +211,7 @@ class CameraPanel:
             is_insp = (cp_s.endswith("/InspectionCamera")
                        or cp_s.endswith("/InspectionCameraPreview"))
             if verbose:
-                self.w._append_log(f"[cam] viewport cam={cp_s or '?'} res={res} insp={is_insp}")
+                self.w.log(f"[cam] viewport cam={cp_s or '?'} res={res} insp={is_insp}")
             if not is_insp or not res or not res[0] or not res[1]:
                 continue
             w, h = int(res[0]), int(res[1])
@@ -220,10 +220,10 @@ class CameraPanel:
                 try:
                     vp.resolution = (n, n)
                     if verbose:
-                        self.w._append_log(f"[cam] locked {cp_s} -> {n}x{n}")
+                        self.w.log(f"[cam] locked {cp_s} -> {n}x{n}")
                 except Exception as e:  # noqa: BLE001
                     if verbose:
-                        self.w._append_log(f"[cam] set resolution failed: {e}")
+                        self.w.log(f"[cam] set resolution failed: {e}")
 
     def _delete_fov_plane(self, key, log):
         import omni.usd
@@ -240,7 +240,7 @@ class CameraPanel:
         for path in sorted(paths, key=len, reverse=True):
             prims.delete_prim(path)
         if log:
-            self.w._append_log(
+            self.w.log(
                 f"[fov:{key}] cleared {len(paths)} plane(s)"
                 if paths else f"[fov:{key}] nothing to clear"
             )
@@ -252,7 +252,7 @@ class CameraPanel:
         fov_h_m = float(t["fov_h"].get_value_as_float()) / 1000.0
         wd_m = float(t["wd"].get_value_as_float()) / 1000.0
         if fov_w_m <= 0.0 or fov_h_m <= 0.0 or wd_m <= 0.0:
-            self.w._append_log(
+            self.w.log(
                 f"[cam:{key}] invalid spec: FOV={fov_w_m * 1000:.1f}x"
                 f"{fov_h_m * 1000:.1f} mm, WD={wd_m * 1000:.1f} mm"
             )
@@ -312,13 +312,13 @@ class CameraPanel:
         stage = omni.usd.get_context().get_stage()
         robot_root = self.targets[key]["root"]
         if not stage.GetPrimAtPath(robot_root).IsValid():
-            self.w._append_log(f"[fov:{key}] robot not found: {robot_root}")
+            self.w.log(f"[fov:{key}] robot not found: {robot_root}")
             return False
         camera_frame = self._find_prim_by_name(
             stage, robot_root, urctl.CAMERA_OPTICAL_FRAME_NAME,
         )
         if camera_frame is None or not camera_frame.IsValid():
-            self.w._append_log(
+            self.w.log(
                 f"[fov:{key}] {urctl.CAMERA_OPTICAL_FRAME_NAME} not found under {robot_root}"
             )
             return False
@@ -369,7 +369,7 @@ class CameraPanel:
         center_line.CreateDisplayColorAttr(Vt.Vec3fArray([Gf.Vec3f(0.0, 0.85, 1.0)]))
         center_line.CreateDisplayOpacityAttr(Vt.FloatArray([0.95]))
 
-        self.w._append_log(
+        self.w.log(
             f"[fov:{key}] rectangle {fov_w_m * 1000:.1f}x{fov_h_m * 1000:.1f} mm "
             f"@ WD={wd_m * 1000:.1f} mm under {camera_frame.GetPath()}"
         )
@@ -435,9 +435,9 @@ class CameraPanel:
         if stage.GetPrimAtPath(scope).IsValid():
             prims.delete_prim(scope)
             if log:
-                self.w._append_log(f"[range:{key}] cleared")
+                self.w.log(f"[range:{key}] cleared")
         elif log:
-            self.w._append_log(f"[range:{key}] nothing to clear")
+            self.w.log(f"[range:{key}] nothing to clear")
 
     def _draw_camera_range_rays(self, key, verbose=False) -> bool:
         """Cast an N×N grid of rays across this camera's FOV from the optical
@@ -460,14 +460,14 @@ class CameraPanel:
                 == UsdGeom.Tokens.invisible):
             self._delete_camera_range(key, log=False)
             if verbose:
-                self.w._append_log(f"[range:{key}] robot hidden - Load & Preview first.")
+                self.w.log(f"[range:{key}] robot hidden - Load & Preview first.")
             return False
         camera_frame = self._find_prim_by_name(
             stage, robot_root, urctl.CAMERA_OPTICAL_FRAME_NAME,
         )
         if camera_frame is None or not camera_frame.IsValid():
             if verbose:
-                self.w._append_log(
+                self.w.log(
                     f"[range:{key}] {urctl.CAMERA_OPTICAL_FRAME_NAME} not found under {robot_root}"
                 )
             return False
@@ -481,7 +481,7 @@ class CameraPanel:
         tm = self._range_trimesh
         if tm is None:
             if verbose:
-                self.w._append_log("[range] no target object mesh - Load Object first.")
+                self.w.log("[range] no target object mesh - Load Object first.")
             return False
 
         M = UsdGeom.Xformable(camera_frame).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
@@ -511,7 +511,7 @@ class CameraPanel:
             )
         except Exception as e:  # noqa: BLE001 — raycast backend / geometry issue
             if verbose:
-                self.w._append_log(f"[range:{key}] raycast failed: {e}")
+                self.w.log(f"[range:{key}] raycast failed: {e}")
             return False
 
         origin_f = Gf.Vec3f(float(origin[0]), float(origin[1]), float(origin[2]))
@@ -531,7 +531,7 @@ class CameraPanel:
         if not seg_points:
             self._delete_camera_range(key, log=False)
             if verbose:
-                self.w._append_log(f"[range:{key}] no rays hit the object (check pose / FOV).")
+                self.w.log(f"[range:{key}] no rays hit the object (check pose / FOV).")
             return False
 
         # Identity /World scope: the ray endpoints are already world-space, so
@@ -553,7 +553,7 @@ class CameraPanel:
         hits.CreateDisplayColorAttr(Vt.Vec3fArray([Gf.Vec3f(1.0, 0.2, 0.2)]))
 
         if verbose:
-            self.w._append_log(
+            self.w.log(
                 f"[range:{key}] {len(hit_pts)}/{len(dirs)} rays hit object "
                 f"(FOV {fov_w_m * 1000:.1f}x{fov_h_m * 1000:.1f} mm @ WD={wd_m * 1000:.1f} mm)"
             )
@@ -608,12 +608,12 @@ class CameraPanel:
         if wh == self._render_resolution:
             return                      # 스펙 편집마다 그래프를 건드리지 않는다
         try:
-            urctl.set_render_resolution(self.w._real_graph_path, wh[0], wh[1])
+            urctl.set_render_resolution(self.w.real_graph_path, wh[0], wh[1])
         except Exception as e:  # noqa: BLE001 — RP 노드가 없을 수 있다(카메라 없이 그래프 생성)
-            self.w._append_log(f"[cam] render product resize skipped: {e}")
+            self.w.log(f"[cam] render product resize skipped: {e}")
             return
         self._render_resolution = wh
-        self.w._append_log(
+        self.w.log(
             f"[cam] render product -> {wh[0]}x{wh[1]} "
             f"(FOV {fov_w_mm:.0f}x{fov_h_mm:.0f} mm)")
 
@@ -639,7 +639,7 @@ class CameraPanel:
         """이 카메라 스펙을 공유 default(로드된 뷰포인트를 만들 때 쓴 값)로 되돌린다."""
         d = self.spec_default
         self._set_camera_spec_mm(key, d["fov_w"], d["fov_h"], d["wd"])
-        self.w._append_log(
+        self.w.log(
             f"[cam:{key}] reset to viewpoint default "
             f"(FOV {d['fov_w']:.0f}x{d['fov_h']:.0f} mm, WD {d['wd']:.0f} mm)")
 
@@ -650,7 +650,7 @@ class CameraPanel:
             from core.viewpoint.storage import load_viewpoints_hdf5
             vp = load_viewpoints_hdf5(h5_path)
         except Exception as e:  # noqa: BLE001 — snapshot is best-effort
-            self.w._append_log(f"[cam] could not read camera spec from h5: {e}")
+            self.w.log(f"[cam] could not read camera spec from h5: {e}")
             return
         self.spec_default = {
             "fov_w": float(vp.fov_width_mm),
@@ -661,7 +661,7 @@ class CameraPanel:
             self._set_camera_spec_mm(
                 key, self.spec_default["fov_w"],
                 self.spec_default["fov_h"], self.spec_default["wd"])
-        self.w._append_log(
+        self.w.log(
             f"[cam] default <- snapshot {vp.fov_width_mm:.1f}x"
             f"{vp.fov_height_mm:.1f} mm @ WD={vp.working_distance_mm:.1f} mm (both cameras)"
         )
@@ -804,7 +804,7 @@ class CameraPanel:
         for path in sorted(paths, key=len, reverse=True):
             prims.delete_prim(path)
         if log:
-            self.w._append_log(
+            self.w.log(
                 f"[spheres] cleared {len(paths)} collision sphere scope(s)"
                 if paths else "[spheres] nothing to clear"
             )
@@ -816,7 +816,7 @@ class CameraPanel:
         stage = omni.usd.get_context().get_stage()
         robot_root = GHOST_ROOT_PATH
         if not stage.GetPrimAtPath(robot_root).IsValid():
-            self.w._append_log(f"[spheres] ghost robot not found: {robot_root}")
+            self.w.log(f"[spheres] ghost robot not found: {robot_root}")
             return
 
         try:
@@ -825,7 +825,7 @@ class CameraPanel:
             )
             fixed_edges = self._load_fixed_urdf_edges(urdf_path)
         except Exception as e:
-            self.w._append_log(f"[spheres] load failed: {e}")
+            self.w.log(f"[spheres] load failed: {e}")
             return
 
         self._delete_collision_spheres(log=False)
@@ -868,7 +868,7 @@ class CameraPanel:
             msg += f" (+{sphere_buffer * 1000:.1f} mm YAML buffer)"
         if missing_links:
             msg += f" (missing links: {', '.join(missing_links)})"
-        self.w._append_log(msg)
+        self.w.log(msg)
 
     def on_clear_collision_spheres(self):
         self._delete_collision_spheres(log=True)

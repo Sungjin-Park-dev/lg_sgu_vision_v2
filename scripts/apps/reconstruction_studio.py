@@ -1,5 +1,18 @@
 #!/usr/bin/env python3
-"""Wrist RGB-D (PiPER+D405, UR+D435f via --config): read-only hand-eye calibration, manual capture, TSDF viewer."""
+"""Reconstruction Studio — 손목 RGB-D(PiPER+D405, --config 로 UR+D435f)로 도면 없는 물체를 복원하는 viser 앱.
+
+로봇에 명령을 보내지 않는다(읽기 전용 보정·수동 촬영·TSDF 뷰어). 세 단계가 패널 순서다:
+  1. 카메라 장착 보정  ChArUco 자세 15개 이상 → hand-eye 계산 → 별도 자세 RGB·depth 검증 → 저장
+  2. 물체 촬영         ROI·제외 영역을 정하고 정지한 자세에서 depth 를 저장 (팔 FK 자세 / 보드 추적 자세)
+  3. 복원              프레임 → TSDF(+ICP) → PLY·OBJ (core.reconstruction.pipeline — Isaac 스캔과 같은 엔진)
+
+읽는 순서: main()(인자·소스·FK 조립) → ScanUI.__init__(GUI 220줄 — 위젯 이름은 docs/workflows/piper-real-scan.md 가
+인용한다) → 아래 섹션 순서(동작 디스패치 → 식별·자세 → 작업 좌표 → 복구 → 보정 → depth 검증 → 촬영 → 표시 →
+복원 → 루프). 상태는 전부 ScanUI 인스턴스에 있다: 보정 상태기계는 samples/holdouts(기록) → candidate(계산) →
+calibration(검증 저장) 순으로 채워지고, identity_locked 가 '같은 카메라·URDF' 를 묶는다; 촬영은 session
+(core.realscan.capture.ScanSession)이 run 폴더를 든다. 엔진(보정 수학·촬영 기본요소·복원)은 core/realscan 과
+core/reconstruction 에 있고 이 파일은 그것을 잇는 UI 다. 하드웨어 없는 회귀는 scripts/checks/check_piper_scan.py.
+"""
 from __future__ import annotations
 
 import argparse
@@ -319,6 +332,7 @@ class ScanUI:
                                                               callback_group=source.service_group)
         self._controls(False)
 
+    # ── 동작 디스패치 — 버튼·촬영 서비스는 전부 _action() 을 거친다(잠금·오류 표시) ───────────────────────────────────────────
     def _remote_capture(self, _request, response):
         """촬영 서비스 요청 — 버튼과 같은 capture() 를 하고 결과를 한 줄로 돌려준다."""
         with self.lock:
@@ -348,6 +362,7 @@ class ScanUI:
             except Exception as exc:
                 self.operation.content = f"**확인 필요:** {exc}"
 
+    # ── 카메라 식별·자세 — 보정 파일과 run 이 '같은 카메라·같은 팔'인지 판정하는 근거 ────────────────────────────────────────────
     def identity(self):
         if self.source is None:
             raise ValueError("저장 결과 보기에서는 촬영할 수 없습니다")
@@ -367,6 +382,7 @@ class ScanUI:
         """depth 카메라의 작업 좌표 자세."""
         return np.linalg.inv(self.base_T_world) @ self._tool_pose(q) @ transform(self.calibration["tool_T_depth"])
 
+    # ── 작업 좌표 — 기본은 로봇 base, '보드로 작업 좌표 설정' 뒤에는 보드(ROI·촬영·복원의 기준) ───────────────────────────────────
     def _frame_label(self):
         return "보드" if self.world_frame == "board" else self.world_frame
 
@@ -451,9 +467,7 @@ class ScanUI:
         self.frame_status.content = self._frame_text() + "\n" + detail
         self.operation.content = "작업 좌표를 보드로 바꿨습니다 — 보드 추적 켜짐"
 
-    def _active_samples(self):
-        return [s for s in self.samples if not s.get("excluded", False)]
-
+    # ── run 복구·설정 불러오기 (--resume-scan / --settings-from) ────────────────────────────────────────────
     def _restore_scan(self):
         if self.calibration is None or json.dumps(self.calibration, sort_keys=True) != self.session.calibration:
             raise ValueError("현재 보정값과 촬영 당시 보정값이 다릅니다. 결과 보기 모드를 사용하세요")
@@ -493,6 +507,10 @@ class ScanUI:
         self.track_board.value = self.world_frame == "board"   # 새 run — 보드 작업 좌표면 보드 추적이 기본
         self.operation.content = (f"ROI·테이블·추가 제외 설정을 `{directory.parent.parent.name}/{directory.name}` 에서 "
                                   "불러왔습니다. 촬영은 새 run 으로 저장됩니다.")
+
+    # ── 1. 카메라 장착 보정 — 자세 기록(samples/holdouts) → 계산(candidate) → 검증 저장(calibration) ─────────────────
+    def _active_samples(self):
+        return [s for s in self.samples if not s.get("excluded", False)]
 
     def _write_samples(self):
         atomic_json(self.cal_record_dir / "samples.json", {"identity": self.identity_locked,
@@ -721,6 +739,7 @@ class ScanUI:
             "| 자세 번호 | 회전 편차 [°] |\n|---|---|\n"+rows)
         self._cal_visibility()
 
+    # ── RGB·depth 검증 — 같은 순간의 depth 를 짝지어 보드 평면과 맞는지 본다(여러 장 중앙값) ───────────────────────────────────
     def _paired_depth(self, color, color_q, identity):
         """RGB 기록과 짝지은 depth — 같은 카메라 설정·짧은 시간 차이·팔 정지를 확인한다."""
         depth, q, dt = self.source.sample("depth", near=color.stamp)
@@ -801,6 +820,7 @@ class ScanUI:
         self._cal_visibility()
         return report
 
+    # ── 2. 물체 촬영 — 제외 영역, 새 run, 정지 촬영(팔 FK 자세 또는 보드 추적 자세) ─────────────────────────────────────────
     def _obstacles(self):
         rows, names = [], []
         if self.table_enabled.value:
@@ -909,6 +929,7 @@ class ScanUI:
             "robot_vs_board_mm": float(np.linalg.norm(T[:3, 3] - robot_T[:3, 3]) * 1000),
             "robot_vs_board_deg": float(np.rad2deg(Rotation.from_matrix(delta[:3, :3]).magnitude()))}
 
+    # ── ROI·3D 표시 — ROI 구, 저장 점군·카메라, 현재 카메라, 복원 메시 ─────────────────────────────────────────────────
     def _centre_roi(self):
         self._check_calibration()
         frame, q, _ = self.source.sample("depth")
@@ -1025,6 +1046,7 @@ class ScanUI:
         self.mesh_handle = self.server.scene.add_mesh_simple("/reconstruction", vertices=mesh.vertices.astype(np.float32),
                                           faces=mesh.faces.astype(np.uint32), color=(220, 190, 140), opacity=1.0)
 
+    # ── 3. 복원 — 워커 스레드에서 TSDF(+ICP), 결과는 run 폴더에 ────────────────────────────────────────────────────
     def _start_reconstruction(self):
         directory = self.loaded or self.session.directory
         if not (directory / "plan.npz").exists():
@@ -1074,6 +1096,7 @@ class ScanUI:
             with self.lock:
                 self.busy = False
 
+    # ── 루프 — _controls() 가 버튼 활성을, update() 가 0.5 s 마다 카메라·관절·미리보기를 갱신 ──────────────────────────────
     def _controls(self, ready):
         self.new_scan_button.disabled = self.busy or self.source is None or self.loaded is not None
         self.object_name.disabled = self.new_scan_button.disabled

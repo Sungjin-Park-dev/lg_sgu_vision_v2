@@ -5,10 +5,10 @@
 이고, 확인·재복원·내보내기는 Viewpoint Studio 의 Scan 패널이 한다. sim 에서만 돈다 — 촬영이 실제
 articulation 을 순간이동시키는데 real 에서는 /joint_states 미러가 같은 관절을 잡고 있다.
 
-창(window)에서 쓰는 것: _ui·_fields·_row·_checkbox_row·_lock·_get_field·_append_log·_set_busy·_clear_busy·
-_inspection_frames·_DIM_WIDGET_STYLE(위젯), _current_object·_scene·_mode·_pipeline_mode·_uv(상태),
-_read_object_world_pose·_place_object_at(물체), _gen_runner·_ik_runner·_pub_runner·_sim_executor(다른 작업),
-_preview·_pending_move(촬영이 로봇을 움직이므로 낡는 것들), _articulation_root.
+창(window)에서 쓰는 것: _ui·_fields·_row·_checkbox_row·_lock·field·log·set_busy·clear_busy·
+inspection_frames·_DIM_WIDGET_STYLE(위젯), current_object·_scene·_mode·_pipeline_mode·_uv(상태),
+_read_object_world_pose·_place_object_at(물체), gen_runner·_ik_runner·pub_runner·executor(다른 작업),
+player·move.pending(촬영이 로봇을 움직이므로 낡는 것들), _articulation_root.
 """
 
 from __future__ import annotations
@@ -53,51 +53,51 @@ class ScanPanel:
         self.runner.pump()
 
     def build(self):
-        ui = self.w._ui
+        ui = self.w.ui
         frame = ui.CollapsableFrame("Scan Object (no CAD)", height=0, collapsed=True)
-        self.w._inspection_frames.append(frame)
+        self.w.inspection_frames.append(frame)
         with frame:
             with ui.VStack(spacing=4):
                 ui.Label(
                     "Scans the loaded object with a wrist depth camera (11 fixed views around it: "
                     "1 top, 4 at 50 deg, 6 at 25 deg) and rebuilds its mesh (sim only). Review, re-run "
                     "and export in Viewpoint Studio's Scan panel.",
-                    height=44, word_wrap=True, style=self.w._DIM_WIDGET_STYLE)
-                self.w._fields["scan_roi_r"] = self.w._row("ROI radius [m]", 0.20)
+                    height=44, word_wrap=True, style=self.w.DIM_WIDGET_STYLE)
+                self.w.fields["scan_roi_r"] = self.w.row("ROI radius [m]", 0.20)
                 with ui.HStack(height=26, spacing=6):
-                    self.w._lock(ui.Button("ROI at Placement", clicked_fn=self.on_roi_at_placement))
-                    self.w._lock(ui.Button("Update Radius", clicked_fn=self.on_update_roi))
-                    self.w._lock(ui.Button("Hide ROI", width=80, clicked_fn=self.on_hide_roi))
+                    self.w.lock(ui.Button("ROI at Placement", clicked_fn=self.on_roi_at_placement))
+                    self.w.lock(ui.Button("Update Radius", clicked_fn=self.on_update_roi))
+                    self.w.lock(ui.Button("Hide ROI", width=80, clicked_fn=self.on_hide_roi))
                 ui.Label("The sphere is centred where the object is placed (its pose, e.g. from the "
                          "ArUco marker). Radius ~ the object's largest size; a loose sphere is fine. "
                          "Move it with the gizmo if needed.",
-                         height=44, word_wrap=True, style=self.w._DIM_WIDGET_STYLE)
-                self.w._fields["scan_name"] = self.w._row("run name", "default")
-                self.w._fields["scan_icp"] = self.w._checkbox_row("ICP pose refine", False)
-                self.w._fields["scan_follow"] = self.w._checkbox_row("move along planned path", True)
-                self.w._fields["scan_speed"] = self.w._row("playback speed [x]", 1.0)
+                         height=44, word_wrap=True, style=self.w.DIM_WIDGET_STYLE)
+                self.w.fields["scan_name"] = self.w.row("run name", "default")
+                self.w.fields["scan_icp"] = self.w.checkbox_row("ICP pose refine", False)
+                self.w.fields["scan_follow"] = self.w.checkbox_row("move along planned path", True)
+                self.w.fields["scan_speed"] = self.w.row("playback speed [x]", 1.0)
                 with ui.CollapsableFrame("Advanced", height=0, collapsed=True):
                     with ui.VStack(spacing=4):
-                        self.w._fields["scan_pattern"] = self.w._checkbox_row(
+                        self.w.fields["scan_pattern"] = self.w.checkbox_row(
                             "fixed 11-view pattern", False)
-                        self.w._fields["scan_all_views"] = self.w._checkbox_row(
+                        self.w.fields["scan_all_views"] = self.w.checkbox_row(
                             "all reachable directions", False)
-                        self.w._fields["scan_n_views"] = self.w._row("candidate directions", 48)
-                        self.w._fields["scan_standoff"] = self.w._row("standoff [m] (0 = sensor)", 0.0)
-                        self.w._fields["scan_min_elev"] = self.w._row("min elevation [deg]", 15.0)
-                        self.w._fields["scan_max_elev"] = self.w._row("max elevation [deg]", 85.0)
-                        self.w._fields["scan_settle"] = self.w._row("settle frames", 2)
-                        self.w._fields["scan_max_steps"] = self.w._row("max frames / pose", 60)
+                        self.w.fields["scan_n_views"] = self.w.row("candidate directions", 48)
+                        self.w.fields["scan_standoff"] = self.w.row("standoff [m] (0 = sensor)", 0.0)
+                        self.w.fields["scan_min_elev"] = self.w.row("min elevation [deg]", 15.0)
+                        self.w.fields["scan_max_elev"] = self.w.row("max elevation [deg]", 85.0)
+                        self.w.fields["scan_settle"] = self.w.row("settle frames", 2)
+                        self.w.fields["scan_max_steps"] = self.w.row("max frames / pose", 60)
                 with ui.HStack(height=28, spacing=6):
-                    self.btn_scan = self.w._lock(ui.Button(
+                    self.btn_scan = self.w.lock(ui.Button(
                         "Scan & Reconstruct", clicked_fn=self.on_scan))
-                    self.btn_cancel = self.w._lock(ui.Button(
+                    self.btn_cancel = self.w.lock(ui.Button(
                         "Cancel", width=80, clicked_fn=self.on_cancel))
                 with ui.HStack(height=26, spacing=6):
-                    self.w._lock(ui.Button("Show Result", clicked_fn=self.on_show_result))
-                    self.w._lock(ui.Button("Hide Result", clicked_fn=self.on_hide_result))
+                    self.w.lock(ui.Button("Show Result", clicked_fn=self.on_show_result))
+                    self.w.lock(ui.Button("Hide Result", clicked_fn=self.on_hide_result))
                 self.status_label = ui.Label("idle", height=20, word_wrap=True,
-                                                   style=self.w._DIM_WIDGET_STYLE)
+                                                   style=self.w.DIM_WIDGET_STYLE)
 
     def _status(self, text: str, color: int = 0xFF999999):
         if self.status_label is not None:
@@ -142,7 +142,7 @@ class ScanPanel:
         if not prim or not prim.IsValid():
             return None
         t = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(0.0).ExtractTranslation()
-        return np.array([float(t[0]), float(t[1]), float(t[2])]), self.w._get_field("scan_roi_r", float)
+        return np.array([float(t[0]), float(t[1]), float(t[2])]), self.w.field("scan_roi_r", float)
 
     def on_roi_at_placement(self) -> bool:
         """물체 놓는 위치(물체 pose = 바닥 중심)를 중심으로 ROI 구를 (다시) 만든다.
@@ -155,11 +155,11 @@ class ScanPanel:
         """
         pose = self.w.object.read_world_pose()
         if pose is None:
-            self.w._append_log("[scan] no target object on stage - Load Object first.")
+            self.w.log("[scan] no target object on stage - Load Object first.")
             return False
-        radius = self.w._get_field("scan_roi_r", float)
+        radius = self.w.field("scan_roi_r", float)
         self._draw_roi(pose[0], radius)
-        self.w._append_log(f"[scan] ROI at placement: center {np.round(pose[0], 4).tolist()} r {radius:.3f} m")
+        self.w.log(f"[scan] ROI at placement: center {np.round(pose[0], 4).tolist()} r {radius:.3f} m")
         return True
 
     def on_update_roi(self):
@@ -168,7 +168,7 @@ class ScanPanel:
         if roi is None:
             self.on_roi_at_placement()
             return
-        self._draw_roi(roi[0], self.w._get_field("scan_roi_r", float))
+        self._draw_roi(roi[0], self.w.field("scan_roi_r", float))
 
     def on_hide_roi(self):
         from isaacsim.core.utils import prims
@@ -216,35 +216,35 @@ class ScanPanel:
         from core.reconstruction import storage   # numpy 만 — 이 프로세스에서 안전
 
         if self.stage is not None:
-            self.w._append_log("[scan] already running")
+            self.w.log("[scan] already running")
             return
-        if self.w._pipeline_mode != "inspection":
-            self.w._append_log("[scan] Inspection pipeline mode only.")
+        if self.w.pipeline_mode != "inspection":
+            self.w.log("[scan] Inspection pipeline mode only.")
             return
-        if self.w._mode != "sim":
-            self.w._append_log("[scan] sim run mode only - capture drives the Isaac robot directly, "
+        if self.w.mode != "sim":
+            self.w.log("[scan] sim run mode only - capture drives the Isaac robot directly, "
                              "which the real-robot mirror would fight.")
             return
         if not omni.timeline.get_timeline_interface().is_playing():
-            self.w._append_log("[scan] press Play first - capture needs physics and rendering.")
+            self.w.log("[scan] press Play first - capture needs physics and rendering.")
             return
-        if (self.w._gen_runner.running or self.w.ik.runner.running or self.w._pub_runner.running
-                or self.w._sim_executor.running):
-            self.w._append_log("[scan] another job is running - wait or cancel it first.")
+        if (self.w.gen_runner.running or self.w.ik.runner.running or self.w.pub_runner.running
+                or self.w.executor.running):
+            self.w.log("[scan] another job is running - wait or cancel it first.")
             return
-        obj = (self.w._current_object or "").strip()
+        obj = (self.w.current_object or "").strip()
         pose = self.w.object.read_world_pose()
         if not obj or pose is None:
-            self.w._append_log("[scan] no target object on stage - Load Object first.")
+            self.w.log("[scan] no target object on stage - Load Object first.")
             return
         roi = self.read_roi()
         if roi is None:                     # 구를 안 그렸으면 놓는 위치에 만든다(기본 방식)
             if not self.on_roi_at_placement():
                 return
             roi = self.read_roi()
-        name = self.w._get_field("scan_name", str).strip()
+        name = self.w.field("scan_name", str).strip()
         if not SCAN_RUN_NAME_RE.fullmatch(name):
-            self.w._append_log(f"[scan] run name '{name}' - use letters, digits, _ . - only.")
+            self.w.log(f"[scan] run name '{name}' - use letters, digits, _ . - only.")
             return
 
         # 기즈모로 옮긴 물체를 config·지지대에 반영한다(시각물도 같이). 계획 서브프로세스에는 pose 를
@@ -252,38 +252,38 @@ class ScanPanel:
         self.w.object.place_at(*pose)
         center, radius = roi
         cmd = [
-            self.w._uv, "run", "scripts/core/reconstruction/scan_plan.py",
-            "--object", obj, "--scene", self.w._scene, "--name", name,
+            self.w.uv, "run", "scripts/core/reconstruction/scan_plan.py",
+            "--object", obj, "--scene", self.w.scene_name, "--name", name,
             "--roi-center", *(f"{v:.6f}" for v in center), "--roi-radius", f"{radius:.6f}",
-            "--n-views", str(self.w._get_field("scan_n_views", int)),
-            "--min-elev", f"{self.w._get_field('scan_min_elev', float):.3f}",
-            "--max-elev", f"{self.w._get_field('scan_max_elev', float):.3f}",
+            "--n-views", str(self.w.field("scan_n_views", int)),
+            "--min-elev", f"{self.w.field('scan_min_elev', float):.3f}",
+            "--max-elev", f"{self.w.field('scan_max_elev', float):.3f}",
             "--object-position", *(f"{v:.6f}" for v in pose[0]),
             "--object-quat", *(f"{v:.6f}" for v in pose[1]),
         ]
-        if self.w._get_field("scan_all_views", bool):
+        if self.w.field("scan_all_views", bool):
             cmd.append("--all-views")
-        elif self.w._get_field("scan_pattern", bool):
+        elif self.w.field("scan_pattern", bool):
             cmd += ["--layout", "pattern"]
         # 궤적은 지금 자세에서 시작해 지금 자세로 돌아온다 — 촬영이 끝나면 로봇이 제자리다.
-        if self.w._get_field("scan_follow", bool):
-            cmd += ["--start-joints", *(f"{v:.6f}" for v in self.w._sim_executor.current_joints())]
+        if self.w.field("scan_follow", bool):
+            cmd += ["--start-joints", *(f"{v:.6f}" for v in self.w.executor.current_joints())]
         else:
             cmd.append("--no-motion")
-        standoff = self.w._get_field("scan_standoff", float)
+        standoff = self.w.field("scan_standoff", float)
         if standoff > 0.0:
             cmd += ["--standoff", f"{standoff:.4f}"]
         self.ctx = {"object": obj, "name": name, "dir": storage.scan_dir(obj, name),
-                          "icp": self.w._get_field("scan_icp", bool),
-                          "settle": self.w._get_field("scan_settle", int),
-                          "follow": self.w._get_field("scan_follow", bool),
-                          "speed": self.w._get_field("scan_speed", float),
-                          "max_steps": self.w._get_field("scan_max_steps", int)}
+                          "icp": self.w.field("scan_icp", bool),
+                          "settle": self.w.field("scan_settle", int),
+                          "follow": self.w.field("scan_follow", bool),
+                          "speed": self.w.field("scan_speed", float),
+                          "max_steps": self.w.field("scan_max_steps", int)}
         self.stage, self.cancel_requested = "plan", False
-        self.w._set_busy(self.btn_cancel)
+        self.w.set_busy(self.btn_cancel)
         self._status("planning scan poses (IK) and the path between them...", 0xFF2277EE)
-        self.w._append_log("[scan] $ " + " ".join(cmd))
-        self.runner.start(cmd, cwd=PROJECT_ROOT, on_line=self.w._append_log,
+        self.w.log("[scan] $ " + " ".join(cmd))
+        self.runner.start(cmd, cwd=PROJECT_ROOT, on_line=self.w.log,
                                 on_exit=self._on_plan_exit)
 
     def _on_plan_exit(self, rc: int):
@@ -301,19 +301,19 @@ class ScanPanel:
         from core.reconstruction import storage
 
         ctx = self.ctx
-        self.w._preview.stop()
+        self.w.player.stop()
         self.w.move.pending = None           # 로봇이 움직인다 — 대기 중이던 이동 계획은 낡는다
         self.on_hide_result()
         self._hide_overlays()
         try:
             plan = storage.load_plan(ctx["dir"])
             self.session = CaptureSession(
-                ctx["dir"], plan, self.w._articulation_root, settle=ctx["settle"],
+                ctx["dir"], plan, self.w.articulation_root, settle=ctx["settle"],
                 max_steps=ctx["max_steps"], motion=ctx["follow"], speed=ctx["speed"],
-                log=self.w._append_log)
+                log=self.w.log)
             self.session.start()
         except Exception as exc:  # noqa: BLE001 — 시작 실패도 깔끔히 되돌린다
-            self.w._append_log(f"[scan] capture could not start: {exc}")
+            self.w.log(f"[scan] capture could not start: {exc}")
             if self.session is not None:
                 self.session.close(restore=True)
                 self.session = None
@@ -357,14 +357,14 @@ class ScanPanel:
             self._finish("capture produced no frames - see log", ok=False)
             return
         ctx = self.ctx
-        cmd = [self.w._uv, "run", "scripts/core/reconstruction/reconstruct.py",
-               "--object", ctx["object"], "--scene", self.w._scene, "--name", ctx["name"]]
+        cmd = [self.w.uv, "run", "scripts/core/reconstruction/reconstruct.py",
+               "--object", ctx["object"], "--scene", self.w.scene_name, "--name", ctx["name"]]
         if ctx["icp"]:
             cmd.append("--icp")
         self.stage = "recon"
         self._status(f"reconstructing ({summary['n_frames']} frames)...", 0xFF2277EE)
-        self.w._append_log("[scan] $ " + " ".join(cmd))
-        self.runner.start(cmd, cwd=PROJECT_ROOT, on_line=self.w._append_log,
+        self.w.log("[scan] $ " + " ".join(cmd))
+        self.runner.start(cmd, cwd=PROJECT_ROOT, on_line=self.w.log,
                                 on_exit=self._on_recon_exit)
 
     def _on_recon_exit(self, rc: int):
@@ -385,19 +385,19 @@ class ScanPanel:
                 msg += (f", accuracy median {e['accuracy_mm']['median']:.2f} mm, "
                         f"{e['completeness']['within_1mm'] * 100:.1f}% within 1 mm")
         except Exception as exc:  # noqa: BLE001 — 요약은 덤이다
-            self.w._append_log(f"[scan] could not read recon.json: {exc}")
-        self.w._append_log(f"[scan] {msg}. Review / re-run / export in Viewpoint Studio's Scan panel "
+            self.w.log(f"[scan] could not read recon.json: {exc}")
+        self.w.log(f"[scan] {msg}. Review / re-run / export in Viewpoint Studio's Scan panel "
                          f"(run '{self.ctx['name']}').")
         self._finish(msg)
 
     def _finish(self, msg: str, ok: bool = True):
         self.stage = None
         self._status(msg, 0xFF33CC33 if ok else 0xFFCC7722)
-        self.w._clear_busy()
+        self.w.clear_busy()
 
     def on_cancel(self):
         if self.stage in ("plan", "recon"):
-            self.w._append_log("[scan] terminating...")
+            self.w.log("[scan] terminating...")
             self.runner.terminate()
         elif self.stage == "capture":
             # 정리(카메라 해제·로봇 복귀)는 pump 에서 한다 — UI 이벤트 안에서 하지 않는다.
@@ -410,11 +410,11 @@ class ScanPanel:
         from pxr import Gf, UsdGeom, Vt
         from core.reconstruction import storage
 
-        obj = (self.w._current_object or "").strip()
-        name = self.w._get_field("scan_name", str).strip()
+        obj = (self.w.current_object or "").strip()
+        name = self.w.field("scan_name", str).strip()
         path = storage.scan_dir(obj, name) / "recon.ply"
         if not obj or not path.exists():
-            self.w._append_log(f"[scan] no reconstruction at {path}")
+            self.w.log(f"[scan] no reconstruction at {path}")
             return
         mesh = trimesh.load(str(path), force="mesh")
         self.on_hide_result()
@@ -432,7 +432,7 @@ class ScanPanel:
         geom.CreateFaceVertexIndicesAttr(Vt.IntArray([int(i) for i in mesh.faces.ravel()]))
         geom.CreateDisplayColorAttr(Vt.Vec3fArray([Gf.Vec3f(0.35, 0.8, 0.45)]))
         geom.CreateDoubleSidedAttr(True)
-        self.w._append_log(f"[scan] showing {path.relative_to(PROJECT_ROOT)} ({len(mesh.faces)} faces)")
+        self.w.log(f"[scan] showing {path.relative_to(PROJECT_ROOT)} ({len(mesh.faces)} faces)")
 
     def on_hide_result(self):
         from isaacsim.core.utils import prims

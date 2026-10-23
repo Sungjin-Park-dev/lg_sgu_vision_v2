@@ -1,10 +1,10 @@
 """PipelineWindow — Isaac Pipeline 의 Omni UI 창. 패널을 조립하고, 잠금·busy·로그·프레임 pump 를 든다.
 
 패널(ui/isaac/panels/*)은 이 창을 window 로 받아 공유 상태를 본다: 위젯 헬퍼(_row·_checkbox_row·
-_num_field·_lock·_lock_view_only·_get_field·_fields), 로그(_append_log), 잠금(_set_busy·_clear_busy·
-_inspection_widgets/_frames), 런타임(_preview·_sim_executor·_gen_runner·_pub_runner·_ctrl_runner·
-_articulation_root·_real_graph_path), 모드(_mode·_pipeline_mode·_scene·_uv), 물체(_current_object·
-_objects·_h5_path_model·_csv_path_model). 패널끼리는 창을 거쳐 부른다(예: self.w.object.read_world_pose()).
+_num_field·_lock·lock_view_only·field·_fields), 로그(log), 잠금(set_busy·clear_busy·
+_inspection_widgets/_frames), 런타임(player·executor·gen_runner·pub_runner·ctrl_runner·
+_articulation_root·real_graph_path), 모드(_mode·_pipeline_mode·_scene·_uv), 물체(current_object·
+_objects·h5_path_model·csv_path_model). 패널끼리는 창을 거쳐 부른다(예: self.w.object.read_world_pose()).
 
 창 자신이 남긴 것: Pipeline/Run 모드 콤보와 그 집행(그래프 게이트·mode_publisher), Inspection 잠금,
 파일 피커, 로그, pump. (예전 apps/isaac_pipeline.py 의 클래스 — 앱에는 main() 만 남았다.)
@@ -49,7 +49,13 @@ from core.isaac.preview import PreviewPlayer
 
 
 class PipelineWindow:
-    """Four-panel Omni UI window: Load / Generate / Preview / Execute + Log."""
+    """Isaac Pipeline 창 — 패널 12개를 워크플로 순서로 조립하고(_build), 모드·잠금·로그·프레임 pump 를 든다.
+
+    패널에 내주는 공개 이름: ui·log()·field()·fields·row()/checkbox_row()/num_field()·lock()/lock_view_only()·
+    set_busy()/clear_busy()·inspection_widgets/frames·DIM_WIDGET_STYLE·mode·pipeline_mode·scene_name·
+    current_object·objects·csv_path_model·h5_path_model·uv·player·executor·gen/pub/ctrl_runner·
+    real_graph_path·articulation_root·open_file_picker()/start_dir_for()·sync_mode_ui(). 밑줄 이름은 창 내부다.
+    """
 
     LOG_MAX_LINES = 500
     # 로봇이 움직이면 Execute 게이트(첫 행 일치)와 Plan/Move 버튼도 따라 바뀌어야 한다 — 이 주기로 재검사(스로틀).
@@ -64,100 +70,80 @@ class PipelineWindow:
                  scene: str = ""):
         import omni.ui as ui
 
-        self._ui = ui
-        self._mode = initial_mode  # "sim" (no live ROS) | "real" (ROS robot)
-        # 활성 씬 이름 — 서브프로세스(check_ik/solve/plan_move)에 그대로 넘긴다.
-        # 앱과 플래너가 다른 셀을 보면 조용히 틀린 궤적이 나온다.
-        self._scene = scene or _cfg_module.ACTIVE_SCENE
-        # Top-level mode: "inspection" (this whole UI) | "moveit" (MoveIt drives robot).
-        self._pipeline_mode = initial_pipeline_mode
-        self._log_lines: list[str] = []
+        self.ui = ui
+
+        # ── 1. 공유 상태 — 패널이 self.w.<이름> 으로 읽고 쓴다 ─────────────────────────
+        self.mode = initial_mode                        # "sim" (ROS 없음) | "real" (ROS 로봇 미러)
+        self.pipeline_mode = initial_pipeline_mode      # "inspection" (이 UI) | "moveit" (MoveIt 이 로봇을 몬다)
+        # 활성 씬 이름 — 서브프로세스(check_ik/solve/plan_move)에 그대로 넘긴다. 앱과 플래너가
+        # 다른 셀을 보면 조용히 틀린 궤적이 나온다.
+        self.scene_name = scene or _cfg_module.ACTIVE_SCENE
+        self.default_object = default_object
+        self.current_object = default_object            # 스테이지에 로드된 물체(기즈모 대상) — Object 패널이 갱신
+        self.objects = discover_objects(PROJECT_ROOT / "data")
+        if default_object and default_object not in self.objects:
+            self.objects.insert(0, default_object)
+        if not self.objects:
+            self.objects = [default_object or "sample"]
+        # "지금 재생·실행할 CSV" 하나 — Preview·Execute 가 같이 쓰고 Generate·Tilt·Move 가 결과를 넣는다.
+        self.csv_path_model = ui.SimpleStringModel("")
+        # viewpoint h5 — Object 패널이 채우고 Solve IK·Generate 가 읽는다.
+        self.h5_path_model = ui.SimpleStringModel("")
+        self.fields: dict = {}                          # 입력칸 모델(key → model). 각 패널의 build() 가 채운다
+        self.log_lines: list[str] = []
         self._log_model = ui.SimpleStringModel("")
-        self._csv_path_model = ui.SimpleStringModel("")
-        self._h5_path_model = ui.SimpleStringModel("")
-        # Tilt 패널 — 기준 궤적 칸·부채꼴·생성 버튼을 든다(Generate 패널 안에 그려진다).
-        self.tilt = TiltPanel(self)
-        self.generate = GeneratePanel(self)    # GLNS 생성 — IK 해 파일 칸을 든다
+        self.uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
 
-        # ONE editable camera spec (mm) shared by both inspection cameras. 프리뷰 고스트와
-        # 실 로봇은 같은 물리 카메라의 두 표현이라, 스펙이 갈리면 프리뷰가 실제와 다른 화각을
-        # 보여주는 거짓말이 된다. 편집하면 두 카메라의 USD intrinsic 에 같이 적용되고,
-        # 공유 default = 로드된 뷰포인트를 만들 때 쓴 카메라 스펙(초기값 + Reset 대상). config
-        # 기본에서 시작해 Show Viewpoints 가 h5 스냅샷으로 갱신한다. UI 입력값 자체는 카메라별로
-        # 분리(테스트용) — preview/execute 에 서로 다른 값을 넣을 수 있다.
-        # _real_graph_path 는 카메라 패널의 렌더 해상도 적용이 쓰므로 패널보다 먼저 있어야 한다
-        # (검사 카메라 렌더 프로덕트가 RealRobotGraph 안에 있다).
-        self._real_graph_path = real_graph_path
-        self.camera = CameraPanel(self)
-
-        self._gen_runner = SubprocessRunner()
-        self.ik = IkPanel(self)                # Solve IK — 자기 러너를 든다
-        self.speed = SpeedPanel(self)          # Motion Speed — 생성기 셋이 cli_args() 를 붙인다
-        self._pub_runner = SubprocessRunner()
-        self._ctrl_runner = SubprocessRunner()   # Cancel 버튼의 goal 취소 (ros2 service call)
-        # Viewpoint Studio(브라우저 앱)는 이 앱과 독립적인 별개 프로그램이다 — 스테이지도
-        # 다른 러너도 건드리지 않고, 오래 살아 있는 서버라 작업 러너와 섞을 수 없다.
-        self.studio = StudioPanel(self)        # Viewpoint Studio 런처 — 자기 러너
-        self.scene = ScenePanel(self)          # prim → 씬 YAML 조각
-        # 모드 발행기(mode_publisher.py) — 이 앱이 ROS 에 하는 유일한 일. 오래 사는 서브
-        # 프로세스라 작업 러너와 섞지 않는다. 스택의 mode_gate 가 이 발행을 보고 집행한다.
-        self._mode_pub_runner = SubprocessRunner()
+        # ── 2. 런타임 — Isaac 그래프 게이트·고스트 재생·실행기·서브프로세스 러너 ────────
+        self.real_graph_path = real_graph_path          # 검사 카메라 렌더 프로덕트가 이 그래프 안에 있다(카메라 패널)
+        self._sim_graph_path = sim_graph_path
+        self.articulation_root = articulation_root
+        # 두 그래프 중 하나만 tick 한다 — apply_mode 참고. Preview 는 고스트(별도 prim 트리)라 그래프와 무관.
+        self._real_graph = GraphTickSwitch(real_graph_path, self.log)
+        self._sim_graph = GraphTickSwitch(sim_graph_path, self.log)
+        self._mode_applied: Optional[str] = None        # 실제로 적용된 마지막 run mode
+        self.player = PreviewPlayer(ghost_root_prim, base_link_path, chain, self.log)   # 고스트 FK 재생
+        self.executor = IsaacArticulationExecutor(articulation_root, JOINT_NAMES, self.log)  # sim 실행기
+        self.gen_runner = SubprocessRunner()            # Generate·Tilt·Plan(Move) 이 차례로 쓴다 — 동시에 못 돈다
+        self.pub_runner = SubprocessRunner()            # real 실행(publish.py)
+        self.ctrl_runner = SubprocessRunner()           # Cancel 버튼의 goal 취소(ros2 service call)
+        # 모드 발행기(mode_publisher.py) — 이 앱이 ROS 에 하는 유일한 일. 오래 사는 서브프로세스라
+        # 작업 러너와 섞지 않는다. 스택의 mode_gate 가 이 발행을 보고 집행한다.
+        self.mode_pub_runner = SubprocessRunner()
         self._mode_pub_retry_at = 0.0
         self._mode_pub_warned = False
-        # Keep GraphTickSwitch around for the publish path. Preview no
-        # longer needs it (ghost is a separate prim tree, not the real UR20),
-        # so we leave the graph untouched during preview — the user-confirmed
-        # stable original idle behavior is preserved.
-        self._real_graph = GraphTickSwitch(real_graph_path, self._append_log)
-        # Separate switch for the MoveIt bridge graph (/isaac_joint_commands).
-        # Only one of (_real_graph, _sim_graph) ticks at a time — see apply_mode.
-        self._sim_graph = GraphTickSwitch(sim_graph_path, self._append_log)
-        self._sim_graph_path = sim_graph_path
-        self._articulation_root = articulation_root
-        self._mode_applied: Optional[str] = None  # last run mode actually applied
-        self._preview = PreviewPlayer(
-            ghost_root_prim, base_link_path, chain, self._append_log,
-        )
-        self._sim_executor = IsaacArticulationExecutor(
-            articulation_root, JOINT_NAMES, self._append_log,
-        )
-        self.move = MovePanel(self)            # Plan/Move to Start·HOME — 대기 중 계획(pending)을 든다
 
-        self._uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
-        if not Path(self._uv).exists() and shutil.which("uv") is None:
-            self._append_log(f"[warn] uv binary not found on PATH; falling back to: {self._uv}")
-
-        # Mutable field models (created in _build).
-        self._fields: dict = {}
-        self.execute = ExecutePanel(self)      # Execute Scan — 첫 행 게이트·실행기 호출
-        # 장시간 작업이 도는 동안 유일하게 살아 있는 위젯(그 작업의 Cancel). None = 유휴.
-        self._busy_cancel = None
-        self.preview = PreviewPanel(self)      # 고스트 재생 바 — 엔진은 self._preview
+        # ── 3. 잠금 — Inspection 위젯(MoveIt 모드에서 회색)·busy(긴 작업 중 Cancel 만 산다) ──
+        self.inspection_widgets: list = []
+        self.inspection_frames: list = []
+        # set_busy 가 건너뛸 위젯(id). 러너·로봇·생성 입력을 건드리지 않는 순수 시각화는 긴 작업
+        # 중에도 켜고 끌 수 있어야 한다 — 실행을 **보려고** 있는 물건이라 하필 실행 중에 잠기면
+        # 쓸 자리가 없다. MoveIt 모드 잠금에서는 빠지지 않는다.
+        self._busy_exempt_ids: set = set()
+        self._busy_cancel = None                        # 긴 작업이 도는 동안 유일하게 살아 있는 위젯. None = 유휴
         self._mode_combo = None
         self._mode_label: Optional["ui.Label"] = None
         self._pipeline_combo = None
         self._pipeline_label: Optional["ui.Label"] = None
-        # Inspection widgets/frames locked (greyed) when pipeline mode = moveit.
-        self._inspection_widgets: list = []
-        self._inspection_frames: list = []
-        # _set_busy 가 건너뛸 위젯(id). 러너·로봇·생성 입력을 건드리지 않는 순수 시각화는
-        # 긴 작업 중에도 켜고 끌 수 있어야 한다 — 실행을 **보려고** 있는 물건이라
-        # 하필 실행 중에 잠기면 쓸 자리가 없다. MoveIt 모드 잠금에서는 빠지지 않는다.
-        self._busy_exempt_ids: set = set()
 
+        # ── 4. 패널 — 생성 순서는 무관하다(패널은 생성자에서 창을 읽지 않는다). 그리는 순서는 _build() ──
+        self.studio = StudioPanel(self)                 # Viewpoint Studio 런처 (자기 러너)
+        self.object = ObjectPanel(self)                 # 물체 로드·pose·ArUco·viewpoint 표시
+        self.scan = ScanPanel(self)                     # 도면 없는 스캔·복원 (자기 러너·촬영 세션)
+        self.ik = IkPanel(self)                         # Solve IK (자기 러너); options() 를 Generate 가 공유
+        self.speed = SpeedPanel(self)                   # Motion Speed; cli_args() 를 생성기 셋이 붙인다
+        self.generate = GeneratePanel(self)             # GLNS solve→verify (gen_runner)
+        self.tilt = TiltPanel(self)                     # Generate 폴더 안에 그려진다 (gen_runner)
+        self.preview = PreviewPanel(self)               # 고스트 재생 바 — 엔진은 self.player
+        self.execute = ExecutePanel(self)               # Execute Scan — 첫 행 게이트·실행기 호출
+        self.move = MovePanel(self)                     # Execute 폴더 안: Plan/Move to Start·HOME (gen_runner)
+        self.camera = CameraPanel(self)                 # 카메라 스펙·FOV·range·충돌 구·뷰포트 잠금 (Preview/Execute 안에 뷰)
+        self.scene = ScenePanel(self)                   # prim → 씬 YAML 조각
+
+        # ── 5. 창 ────────────────────────────────────────────────────────────────────
+        if not Path(self.uv).exists() and shutil.which("uv") is None:
+            self.log(f"[warn] uv binary not found on PATH; falling back to: {self.uv}")
         self._window = ui.Window("Pipeline UI", width=520, height=820)
-        self._default_object = default_object
-        # Object currently loaded in the scene (gizmo target). Tracked so Generate
-        # can validate the picked h5 against it and warn on mismatch.
-        self._current_object = default_object
-        self._objects = discover_objects(PROJECT_ROOT / "data")
-        if default_object and default_object not in self._objects:
-            self._objects.insert(0, default_object)
-        if not self._objects:
-            self._objects = [default_object or "sample"]
-        self.object = ObjectPanel(self)       # 물체 로드·pose·ArUco·viewpoint 표시 (콤보 후보는 위 _objects)
-        # Scan Object 패널 — 자기 러너·단계·세션을 들고 pump() 로 촬영을 민다.
-        self.scan = ScanPanel(self)
         self._build()
 
         # Dock into the right-hand panel instead of floating as a standalone
@@ -171,13 +157,13 @@ class PipelineWindow:
                 "Property", ui.DockPolicy.CURRENT_WINDOW_IS_ACTIVE
             )
         except Exception as e:  # noqa: BLE001 — docking is cosmetic, never fatal
-            self._append_log(f"[ui] dock failed ({e}); window stays floating")
+            self.log(f"[ui] dock failed ({e}); window stays floating")
 
     # ------------------------------------------------------------------
     # UI construction
     # ------------------------------------------------------------------
     def _build(self):
-        ui = self._ui
+        ui = self.ui
         with self._window.frame:
             with ui.ScrollingFrame(
                 horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_AS_NEEDED,
@@ -207,23 +193,23 @@ class PipelineWindow:
                     self.scene.build()
                     self._build_log()
 
-    def _lock(self, widget):
+    def lock(self, widget):
         """Register an interactive widget so it greys out in MoveIt mode. Returns it."""
-        self._inspection_widgets.append(widget)
+        self.inspection_widgets.append(widget)
         return widget
 
-    def _lock_view_only(self, widget):
-        """_lock 과 같되 **긴 작업 중에는 잠기지 않는다**(_set_busy 예외).
+    def lock_view_only(self, widget):
+        """_lock 과 같되 **긴 작업 중에는 잠기지 않는다**(set_busy 예외).
 
         시각화 토글 전용이다: 스테이지에 선을 긋고 지울 뿐이라 러너·로봇·생성 입력 중
         무엇도 건드리지 않는다. 잠글 이유가 없고, 오히려 실행 중에 가장 필요하다.
         MoveIt 모드 잠금에는 그대로 포함된다 — 거기서는 패널 프레임 자체가 꺼진다.
         """
         self._busy_exempt_ids.add(id(widget))
-        return self._lock(widget)
+        return self.lock(widget)
 
-    def _row(self, label: str, model, width: int = 180):
-        ui = self._ui
+    def row(self, label: str, model, width: int = 180):
+        ui = self.ui
         with ui.HStack(height=22, spacing=6):
             ui.Label(label, width=width)
             if isinstance(model, str):
@@ -241,33 +227,33 @@ class PipelineWindow:
             else:
                 raise TypeError(type(model))
 
-    def _checkbox_row(self, label: str, default: bool, width: int = 180):
-        """라벨 + 실제 체크박스 한 줄. 모델을 반환한다(_get_field(key, bool)로 읽음)."""
-        ui = self._ui
+    def checkbox_row(self, label: str, default: bool, width: int = 180):
+        """라벨 + 실제 체크박스 한 줄. 모델을 반환한다(field(key, bool)로 읽음)."""
+        ui = self.ui
         with ui.HStack(height=22, spacing=6):
             ui.Label(label, width=width)
             cb = ui.CheckBox()
             cb.model.set_value(bool(default))
             return cb.model
 
-    def _num_field(self, default, width: int = 70):
+    def num_field(self, default, width: int = 70):
         """라벨 없는 좁은 숫자 입력 한 칸 (한 줄에 min/max/n 을 나란히 놓을 때). 모델 반환."""
-        ui = self._ui
+        ui = self.ui
         f = ui.IntField(width=width) if isinstance(default, int) else ui.FloatField(width=width)
         f.model.set_value(default)
-        self._lock(f)
+        self.lock(f)
         return f.model
 
     # ------------------------------------------------------------------
     # Pipeline mode panel (Inspection / MoveIt) — top-level selector
     # ------------------------------------------------------------------
     def _build_panel_pipeline_mode(self):
-        ui = self._ui
+        ui = self.ui
         with ui.CollapsableFrame("Pipeline Mode", height=0, collapsed=False):
             with ui.VStack(spacing=4):
                 with ui.HStack(height=26, spacing=8):
                     ui.Label("Pipeline", width=80)
-                    idx = 1 if self._pipeline_mode == "moveit" else 0
+                    idx = 1 if self.pipeline_mode == "moveit" else 0
                     self._pipeline_combo = ui.ComboBox(
                         idx, "Inspection", "MoveIt")
                     self._pipeline_combo.model.add_item_changed_fn(
@@ -275,7 +261,7 @@ class PipelineWindow:
                     self._pipeline_label = ui.Label(self._pipeline_text(), width=160)
 
     def _pipeline_text(self) -> str:
-        if self._pipeline_mode == "moveit":
+        if self.pipeline_mode == "moveit":
             return "MoveIt (Inspection locked)"
         return "Inspection"
 
@@ -295,25 +281,25 @@ class PipelineWindow:
                                  실로봇 쪽 컨트롤러 활성화와 Isaac 명령 릴레이를 집행한다.
         앱은 컨트롤러도 ROS 파라미터도 직접 건드리지 않는다.
         """
-        self._pipeline_mode = mode
+        self.pipeline_mode = mode
         self._set_inspection_ui_enabled(mode != "moveit")
         if mode == "inspection":
-            self._sync_mode_ui()  # restore Execute-button state after unlock
+            self.sync_mode_ui()  # restore Execute-button state after unlock
         self._sync_pipeline_ui()
 
         hold_q = None
-        if self._mode == "sim" and mode == "inspection":
+        if self.mode == "sim" and mode == "inspection":
             try:
-                hold_q = self._sim_executor.current_joints()
+                hold_q = self.executor.current_joints()
             except Exception:  # noqa: BLE001 — 부팅 직후엔 아직 physics view 가 없다
                 pass
         self._apply_sim_graph_gates()
         if hold_q is not None:
             # 관절 쓰는 노드를 끈 순간의 자세를 PD 목표로 다시 써 둔다 — 드라이브에 다른
             # 목표가 남아 있어도 제자리를 지킨다.
-            self._sim_executor.hold(hold_q)
+            self.executor.hold(hold_q)
         self._publish_mode()
-        self._append_log(
+        self.log(
             f"[pipeline] -> {mode.upper()} :: "
             + ("MoveIt drives, Inspection locked" if mode == "moveit"
                else "Inspection drives, MoveIt blocked"))
@@ -327,8 +313,8 @@ class PipelineWindow:
 
         run mode 와 pipeline mode 어느 쪽이 바뀌어도 이 한 함수가 다시 계산한다.
         """
-        sim = self._mode == "sim"
-        drive = sim and self._pipeline_mode == "moveit"
+        sim = self.mode == "sim"
+        drive = sim and self.pipeline_mode == "moveit"
         self._sim_graph.set_active(True)
         self._sim_graph.set_node_disabled("ArticulationController", not drive)
         self._sim_graph.set_node_disabled("PublishJointState", not sim)
@@ -339,7 +325,7 @@ class PipelineWindow:
     MODE_PUB_RETRY_S = 15.0
 
     def _mode_string(self) -> str:
-        return f"{self._mode}/{self._pipeline_mode}"
+        return f"{self.mode}/{self.pipeline_mode}"
 
     def _publish_mode(self):
         """/looksgood/mode 에 지금 모드를 계속 발행하게 한다 — 이 앱이 ROS 에 하는 유일한 일.
@@ -349,30 +335,30 @@ class PipelineWindow:
         멈추면 스택의 mode_gate 가 fail-safe(궤적 컨트롤러 전부 비활성)로 간다.
         """
         mode = self._mode_string()
-        if self._mode_pub_runner.running and self._mode_pub_runner.write_line(mode):
+        if self.mode_pub_runner.running and self.mode_pub_runner.write_line(mode):
             return
         shell = ("source /opt/ros/jazzy/setup.bash && "
                  f"exec python3 scripts/moveit/mode_publisher.py --mode {mode}")
 
         def on_line(line: str):
             self._mode_pub_warned = False
-            self._append_log(f"[mode] {line}")
+            self.log(f"[mode] {line}")
 
         def on_exit(rc: int):
-            if not self._mode_pub_warned and not self._mode_pub_runner.cancelled:
+            if not self._mode_pub_warned and not self.mode_pub_runner.cancelled:
                 self._mode_pub_warned = True
-                self._append_log(
+                self.log(
                     f"[mode] publisher exited (rc={rc}) - no ROS env? MoveIt and the real "
                     f"robot stay blocked until it runs; retrying every "
                     f"{self.MODE_PUB_RETRY_S:.0f}s")
 
         self._mode_pub_retry_at = time.time() + self.MODE_PUB_RETRY_S
-        self._mode_pub_runner.start(["bash", "-c", shell], cwd=PROJECT_ROOT,
+        self.mode_pub_runner.start(["bash", "-c", shell], cwd=PROJECT_ROOT,
                                     on_line=on_line, on_exit=on_exit, stdin=True)
 
     def _mode_pub_tick(self, dt: float):
         """발행기가 죽어 있으면 간격을 두고 다시 띄운다 — 스택이 나중에 떠도 모드는 계속 들려야 한다."""
-        if self._mode_pub_runner.running or time.time() < self._mode_pub_retry_at:
+        if self.mode_pub_runner.running or time.time() < self._mode_pub_retry_at:
             return
         self._publish_mode()
 
@@ -381,8 +367,8 @@ class PipelineWindow:
 
     # Style overrides toggled with the lock so panels also *look* disabled
     # (this Isaac theme doesn't auto-grey on .enabled=False).
-    _DIM_WIDGET_STYLE = {"color": 0xFF666666}            # dim text/foreground
-    _DIM_FRAME_STYLE = {"CollapsableFrame": {"color": 0xFF666666},
+    DIM_WIDGET_STYLE = {"color": 0xFF666666}            # dim text/foreground
+    DIM_FRAME_STYLE = {"CollapsableFrame": {"color": 0xFF666666},
                         "Label": {"color": 0xFF666666}}
 
     def _set_inspection_ui_enabled(self, on: bool):
@@ -391,69 +377,69 @@ class PipelineWindow:
         Sets .enabled (blocks input) AND a dimmed style (visual cue); clearing
         the style with {} reverts to the theme default when re-enabled.
         """
-        w_style = {} if on else self._DIM_WIDGET_STYLE
-        f_style = {} if on else self._DIM_FRAME_STYLE
-        for w in self._inspection_widgets:
+        w_style = {} if on else self.DIM_WIDGET_STYLE
+        f_style = {} if on else self.DIM_FRAME_STYLE
+        for w in self.inspection_widgets:
             try:
                 w.enabled = on
                 w.style = w_style
             except Exception:  # noqa: BLE001 — best-effort, never fatal
                 pass
-        for f in self._inspection_frames:
+        for f in self.inspection_frames:
             try:
                 f.enabled = on
                 f.style = f_style
             except Exception:  # noqa: BLE001
                 pass
 
-    def _set_busy(self, cancel_button=None):
+    def set_busy(self, cancel_button=None):
         """장시간 작업이 도는 동안 Inspection 위젯을 전부 잠그고 그 작업의 Cancel 하나만 남긴다.
 
         IK 체크 / 스캔·틸트 생성 / 이동 / 실행이 모두 같은 스테이지 상태(물체 pose, 선택한
         h5·CSV)와 같은 러너를 공유한다. 도중에 다른 버튼이 눌리면 입력이 바뀐 채로 결과가
         돌아오거나 러너가 갈아엎힌다 — 그래서 하나가 돌면 나머지는 전부 잠근다.
 
-        프레임(_inspection_frames)은 건드리지 않는다: 컨테이너를 비활성화하면 살려둔 Cancel
+        프레임(inspection_frames)은 건드리지 않는다: 컨테이너를 비활성화하면 살려둔 Cancel
         버튼까지 같이 죽을 수 있다. 잠금은 위젯 단위로만 한다.
         """
         self._busy_cancel = cancel_button
-        for widget in self._inspection_widgets:
+        for widget in self.inspection_widgets:
             keep = widget is cancel_button or id(widget) in self._busy_exempt_ids
             try:
                 widget.enabled = keep
-                widget.style = {} if keep else self._DIM_WIDGET_STYLE
+                widget.style = {} if keep else self.DIM_WIDGET_STYLE
             except Exception:  # noqa: BLE001 — best-effort, never fatal
                 pass
 
-    def _clear_busy(self):
+    def clear_busy(self):
         """작업이 끝났다 — Inspection UI 를 되살리고 모드별 상태를 다시 반영한다."""
         self._busy_cancel = None
-        if self._pipeline_mode != "inspection":
+        if self.pipeline_mode != "inspection":
             return          # MoveIt 락이 이긴다 — 그쪽이 계속 잠근 상태로 두어야 한다
         self._set_inspection_ui_enabled(True)
-        self._sync_mode_ui()
+        self.sync_mode_ui()
 
     def _sync_pipeline_ui(self):
         if self._pipeline_label is not None:
             self._pipeline_label.text = self._pipeline_text()
             self._pipeline_label.style = {
-                "color": 0xFF3399FF if self._pipeline_mode == "moveit" else 0xFFCCCCCC
+                "color": 0xFF3399FF if self.pipeline_mode == "moveit" else 0xFFCCCCCC
             }
 
     # ------------------------------------------------------------------
     # Mode panel (sim / real) + helpers
     # ------------------------------------------------------------------
     def _build_panel_mode(self):
-        ui = self._ui
+        ui = self.ui
         # Run mode (sim/real) is a TOP-LEVEL axis like Pipeline mode — it must stay
         # selectable in BOTH MoveIt and Inspection. So it is NOT added to the
-        # Inspection lock lists (_inspection_frames/_lock).
+        # Inspection lock lists (inspection_frames/_lock).
         frame = ui.CollapsableFrame("Run Mode", height=0, collapsed=False)
         with frame:
             with ui.VStack(spacing=4):
                 with ui.HStack(height=26, spacing=8):
                     ui.Label("Run mode", width=80)
-                    idx = 0 if self._mode == "sim" else 1
+                    idx = 0 if self.mode == "sim" else 1
                     self._mode_combo = ui.ComboBox(
                         idx, "Simulation (Isaac only)", "Real (ROS robot)")
                     self._mode_combo.model.add_item_changed_fn(self._on_mode_changed)
@@ -464,7 +450,7 @@ class PipelineWindow:
                 #          height=40, word_wrap=True)
 
     def _mode_text(self) -> str:
-        return f"{self._mode.upper()}"
+        return f"{self.mode.upper()}"
 
     def _on_mode_changed(self, *_):
         if self._mode_combo is None:
@@ -483,44 +469,44 @@ class PipelineWindow:
         apply_pipeline_mode 와 같은 두 동작(Isaac 게이트 + 모드 발행)으로 끝난다. 실로봇 쪽
         (컨트롤러·릴레이)은 스택의 mode_gate 가 발행된 모드를 보고 집행한다.
         """
-        self._mode = mode
+        self.mode = mode
         if mode == "sim":
             self._real_graph.set_active(False)      # /RealRobotGraph mirror off
             which = ("/SimRobotGraph drives (live /isaac_joint_commands)"
-                     if self._pipeline_mode == "moveit"
+                     if self.pipeline_mode == "moveit"
                      else "in-process executor drives Isaac UR20 (ROS-free)")
         else:  # real
-            clear_artic_commands(self._real_graph_path)
+            clear_artic_commands(self.real_graph_path)
             self._real_graph.set_active(True)       # /RealRobotGraph mirror on
             which = "/RealRobotGraph mirrors real /joint_states (twin)"
         self._apply_sim_graph_gates()
         self._mode_applied = mode
-        self._sync_mode_ui()
+        self.sync_mode_ui()
         self._publish_mode()
-        self._append_log(f"[run-mode] -> {mode.upper()} :: {which}")
+        self.log(f"[run-mode] -> {mode.upper()} :: {which}")
 
 
-    def _sync_mode_ui(self):
+    def sync_mode_ui(self):
         if self._mode_label is not None:
             self._mode_label.text = self._mode_text()
             self._mode_label.style = {
-                "color": 0xFF33CC33 if self._mode == "real" else 0xFFFF6622
+                "color": 0xFF33CC33 if self.mode == "real" else 0xFFFF6622
             }
         self.execute.sync_button()
         # Unified labels across sim/real (sim naming is the standard). "Move to Start" 는
         # 스캔·틸트 공용이다 — 두 궤적이 같은 CSV 칸을 쓰므로 하는 일이 정확히 같다.
-        # _pub_runner 항이 빠져 있어 real 이동 중에 버튼이 되살아났다(기존 버그).
+        # pub_runner 항이 빠져 있어 real 이동 중에 버튼이 되살아났다(기존 버그).
         # IK 러너·스캔도 같은 이유로 넣는다 — 빠져 있으면 0.25 s 마다 이 함수가 그 작업 도중에
         # Plan/Move 를 되살린다.
         idle = (
-            self._pipeline_mode == "inspection" and not self._gen_runner.running
-            and not self._sim_executor.running and not self._pub_runner.running
+            self.pipeline_mode == "inspection" and not self.gen_runner.running
+            and not self.executor.running and not self.pub_runner.running
             and not self.ik.runner.running and not self.scan.running
         )
         self.move.sync_buttons(idle)
 
     def _build_log(self):
-        ui = self._ui
+        ui = self.ui
         with ui.CollapsableFrame("Log", height=0):
             with ui.ScrollingFrame(height=260,
                                     horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_AS_NEEDED,
@@ -530,17 +516,17 @@ class PipelineWindow:
     # ------------------------------------------------------------------
     # Log helpers
     # ------------------------------------------------------------------
-    def _append_log(self, line: str):
-        self._log_lines.append(line)
-        if len(self._log_lines) > self.LOG_MAX_LINES:
-            self._log_lines = self._log_lines[-self.LOG_MAX_LINES:]
-        self._log_model.set_value("\n".join(self._log_lines))
+    def log(self, line: str):
+        self.log_lines.append(line)
+        if len(self.log_lines) > self.LOG_MAX_LINES:
+            self.log_lines = self.log_lines[-self.LOG_MAX_LINES:]
+        self._log_model.set_value("\n".join(self.log_lines))
 
     # ------------------------------------------------------------------
     # Generate panel callbacks
     # ------------------------------------------------------------------
-    def _get_field(self, key, kind):
-        m = self._fields[key]
+    def field(self, key, kind):
+        m = self.fields[key]
         if kind is bool:
             return m.get_value_as_bool()
         if kind is str:
@@ -551,7 +537,7 @@ class PipelineWindow:
             return m.get_value_as_float()
         raise TypeError(kind)
 
-    def _open_file_picker(self, title: str, model, item_label: str, ext: str, start_dir: str,
+    def open_file_picker(self, title: str, model, item_label: str, ext: str, start_dir: str,
                           on_selected=None):
         """Open the Omni file picker filtered to `ext`, writing the pick into `model`.
 
@@ -561,12 +547,12 @@ class PipelineWindow:
         def _on_apply(filename: str, dirname: str):
             full = os.path.join(dirname, filename) if filename else dirname
             model.set_value(full)
-            self._append_log(f"[browse] selected: {full}")
+            self.log(f"[browse] selected: {full}")
             if on_selected is not None:
                 try:
                     on_selected(full)
                 except Exception as e:  # noqa: BLE001 — 부가 동작이 선택을 막지 않게
-                    self._append_log(f"[browse] post-select hook failed: {e}")
+                    self.log(f"[browse] post-select hook failed: {e}")
             try:
                 dialog.hide()
             except Exception:
@@ -581,7 +567,7 @@ class PipelineWindow:
         try:
             from omni.kit.window.filepicker import FilePickerDialog
         except ImportError as e:
-            self._append_log(f"[browse] file picker unavailable: {e}")
+            self.log(f"[browse] file picker unavailable: {e}")
             return
 
         try:
@@ -596,15 +582,15 @@ class PipelineWindow:
             )
             dialog.show()
         except Exception as e:
-            self._append_log(f"[browse] picker open failed: {e}")
+            self.log(f"[browse] picker open failed: {e}")
 
-    def _start_dir_for(self, model, *subdirs: str) -> str:
+    def start_dir_for(self, model, *subdirs: str) -> str:
         """Sensible picker start dir: the model's current parent if valid, else
         the first existing of data/{object}/<subdirs...>, data/, PROJECT_ROOT."""
         current = model.get_value_as_string().strip()
         if current and Path(current).parent.is_dir():
             return str(Path(current).parent)
-        obj = (self._current_object or "sample").strip() or "sample"
+        obj = (self.current_object or "sample").strip() or "sample"
         candidates = [PROJECT_ROOT / "data" / obj / sd for sd in subdirs]
         candidates += [PROJECT_ROOT / "data", PROJECT_ROOT]
         return str(next((p for p in candidates if p.is_dir()), PROJECT_ROOT))
@@ -614,21 +600,21 @@ class PipelineWindow:
         # 세션을 시작하므로, 순서가 반대면 시작 직후 렌더 없이 step 이 한 번 세어진다 — step 은
         # "렌더 한 번 뒤" 에만 불려야 한다(CaptureSession 의 계약).
         self.scan.pump()
-        self._gen_runner.pump()
+        self.gen_runner.pump()
         self.ik.pump()
-        self._pub_runner.pump()
-        self._ctrl_runner.pump()
+        self.pub_runner.pump()
+        self.ctrl_runner.pump()
         self.studio.pump()
-        self._mode_pub_runner.pump()
+        self.mode_pub_runner.pump()
         self._mode_pub_tick(dt)
-        self._sim_executor.step(dt)
+        self.executor.step(dt)
         self.camera.pump(dt, paused=self.scan.stage == "capture")
         # While anything long-running is going (execute / generate / IK check), lock
         # BOTH mode combos: switching pipeline mode would deactivate the inspection
         # controller and abort the trajectory, and switching run mode (sim/real) would
         # move the ground under a job that already picked its target.
-        busy = (self._pub_runner.running or self._sim_executor.running
-                or self._gen_runner.running or self.ik.runner.running
+        busy = (self.pub_runner.running or self.executor.running
+                or self.gen_runner.running or self.ik.runner.running
                 or self.scan.running)
         if self._pipeline_combo is not None:
             self._pipeline_combo.enabled = not busy
@@ -639,7 +625,7 @@ class PipelineWindow:
         if self._gate_accum >= self.EXECUTE_GATE_REFRESH_DT:
             self._gate_accum = 0.0
             try:
-                self._sync_mode_ui()
+                self.sync_mode_ui()
                 # 같은 경로로 CSV 를 다시 구우면 모델 값이 안 바뀌어 콜백이 안 온다.
                 # 여기서 mtime 만 확인한다(캐시가 맞으면 stat 한 번이 전부다).
                 self.tilt.refresh_row_label()

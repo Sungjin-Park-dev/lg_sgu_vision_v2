@@ -59,11 +59,11 @@ def steps(n=3):
     for _ in range(n):
         w.pump(1/60); sim.step(render=True)
 def flush_log(tag, start):
-    for line in w._log_lines[start:]:
+    for line in w.log_lines[start:]:
         print(f"    [{tag}] {line}", flush=True)
-    return len(w._log_lines)
+    return len(w.log_lines)
 def run(name, fn, settle=3):
-    start = len(w._log_lines)
+    start = len(w.log_lines)
     print(f"[smoke] ▶ {name}", flush=True)
     try:
         r = fn(); steps(settle); flush_log(name, start)
@@ -72,11 +72,11 @@ def run(name, fn, settle=3):
         steps(1); flush_log(name, start)
         print(f"[smoke] ✗ {name}: {type(exc).__name__}: {exc}", flush=True); traceback.print_exc(); fails.append(name)
 def wait_runners(name, timeout):
-    runners = [w.ik.runner, w._gen_runner, w._pub_runner, w.scan.runner, w._ctrl_runner]
-    t0 = time.time(); start = len(w._log_lines)
+    runners = [w.ik.runner, w.gen_runner, w.pub_runner, w.scan.runner, w.ctrl_runner]
+    t0 = time.time(); start = len(w.log_lines)
     while any(r.running for r in runners) and time.time() - t0 < timeout:
         steps(1)
-        if len(w._log_lines) > start: start = flush_log(name, start)
+        if len(w.log_lines) > start: start = flush_log(name, start)
     steps(3); flush_log(name, start)
     if any(r.running for r in runners):
         print(f"[smoke] ✗ {name}: still running after {timeout}s", flush=True); fails.append(name + ":timeout")
@@ -88,8 +88,23 @@ h5 = ROOT / "data/sample/viewpoint/74/viewpoints_delaunay+agglomerative.h5"
 csv = ROOT / "data/sample/trajectory/74/trajectory.csv"
 run("object.on_load", w.object.on_load)
 run("object.on_read_pose", w.object.on_read_pose)
+def _pose_rows_check():
+    # 토글은 패널이 자기 행 목록(pose_rows/marker_pose_rows)을 들고 있어야 뭔가를 숨긴다 — 비어 있으면 조용히 아무 일도 안 한다
+    w.fields["marker_pose_rows"].set_value(True); w.object._toggle_marker_pose_rows()
+    n = (len(w.object.pose_rows), len(w.object.marker_pose_rows))
+    w.fields["marker_pose_rows"].set_value(False); w.object._toggle_marker_pose_rows()
+    assert n[0] == 2 and n[1] >= 1, f"pose rows not registered on the panel: {n}"
+    return n
+run("object pose-row toggle", _pose_rows_check)
+def _speed_check():
+    w.fields["scan_factor"].set_value(1.5); w.speed._on_changed("scan", "scan_factor")
+    args = w.speed.cli_args()
+    w.fields["scan_factor"].set_value(1.0); w.speed._on_changed("scan", "scan_factor")   # 이후 Generate 의 timing 은 기본값으로
+    assert "--ee-speed-mm-s" in args, args
+    return args
+run("speed._on_changed(scan)", _speed_check)
 run("move.on_log_joints", w.move.on_log_joints)
-w._h5_path_model.set_value(str(h5))
+w.h5_path_model.set_value(str(h5))
 run("object.on_show_viewpoints", w.object.on_show_viewpoints)
 run("camera.on_toggle_fov(preview)", lambda: w.camera.on_toggle_fov("preview"))
 run("camera.on_toggle_range(preview)", lambda: w.camera.on_toggle_range("preview"))
@@ -100,7 +115,7 @@ run("scan.on_update_roi", w.scan.on_update_roi)
 run("scan.on_hide_roi", w.scan.on_hide_roi)
 run("object.on_show_marker", w.object.on_show_marker)
 run("object.on_hide_marker", w.object.on_hide_marker)
-w._csv_path_model.set_value(str(csv))
+w.csv_path_model.set_value(str(csv))
 run("preview.on_load", w.preview.on_load)
 run("preview.on_play", w.preview.on_play, settle=60)
 run("preview.on_stop", w.preview.on_stop)
@@ -113,12 +128,12 @@ wait_runners("check_ik", 600)
 run("move.on_plan(approach)", lambda: w.move.on_plan("approach"))
 wait_runners("plan_move", 600)
 if SCAN:
-    w._fields["scan_name"].set_value("smoke")
+    w.fields["scan_name"].set_value("smoke")
     run("scan.on_scan", w.scan.on_scan)
-    t0 = time.time(); start = len(w._log_lines)
+    t0 = time.time(); start = len(w.log_lines)
     while w.scan.running and time.time() - t0 < 900:
         steps(1)
-        if len(w._log_lines) > start: start = flush_log("scan", start)
+        if len(w.log_lines) > start: start = flush_log("scan", start)
     steps(3); flush_log("scan", start)
     if w.scan.running:
         print("[smoke] ✗ scan: still running after 900s", flush=True); fails.append("scan:timeout"); w.scan.on_cancel()

@@ -1,7 +1,7 @@
 """Preview 패널 — 고스트 로봇(물리 없음)으로 CSV 궤적을 재생한다. 실제 로봇·ROS 는 건드리지 않는다.
 
-재생 엔진은 창의 _preview(core.isaac.preview.PreviewPlayer) — Generate·Tilt·Move 가 결과를 거기 자동
-로드하고 이 패널의 update_slider_bounds()/refresh_status() 로 바를 맞춘다. CSV 칸(_csv_path_model)은
+재생 엔진은 창의 player(core.isaac.preview.PreviewPlayer) — Generate·Tilt·Move 가 결과를 거기 자동
+로드하고 이 패널의 update_slider_bounds()/refresh_status() 로 바를 맞춘다. CSV 칸(csv_path_model)은
 Execute 패널과 공유한다(같은 파일이 "지금 재생·실행할 것").
 """
 
@@ -22,9 +22,9 @@ class PreviewPanel:
         self.status_label = None
 
     def build(self):
-        ui = self.w._ui
+        ui = self.w.ui
         frame = ui.CollapsableFrame("Preview in Simulation", height=0)
-        self.w._inspection_frames.append(frame)
+        self.w.inspection_frames.append(frame)
         with frame:
             with ui.VStack(spacing=4):
                 # ui.Label("Ghost playback inside Isaac — visual only, never touches the real "
@@ -32,17 +32,17 @@ class PreviewPanel:
                 #          height=28, word_wrap=True)
                 with ui.HStack(height=22, spacing=6):
                     ui.Label("CSV path", width=80)
-                    self.w._lock(ui.StringField(model=self.w._csv_path_model))
-                    self.w._lock(ui.Button("Browse...", width=80, clicked_fn=self.on_browse_csv))
+                    self.w.lock(ui.StringField(model=self.w.csv_path_model))
+                    self.w.lock(ui.Button("Browse...", width=80, clicked_fn=self.on_browse_csv))
                 with ui.HStack(height=28, spacing=6):
-                    self.w._lock(ui.Button("Load & Preview", clicked_fn=self.on_load))
-                    self.w._lock(ui.Button("Play", clicked_fn=self.on_play))
-                    self.w._lock(ui.Button("Pause", clicked_fn=self.on_pause))
-                    self.w._lock(ui.Button("Stop", clicked_fn=self.on_stop))
+                    self.w.lock(ui.Button("Load & Preview", clicked_fn=self.on_load))
+                    self.w.lock(ui.Button("Play", clicked_fn=self.on_play))
+                    self.w.lock(ui.Button("Pause", clicked_fn=self.on_pause))
+                    self.w.lock(ui.Button("Stop", clicked_fn=self.on_stop))
                 with ui.HStack(height=28, spacing=6):
-                    self.w._lock_view_only(ui.Button(
+                    self.w.lock_view_only(ui.Button(
                         "Show Collision Spheres", clicked_fn=self.w.camera.on_show_collision_spheres))
-                    self.w._lock_view_only(ui.Button(
+                    self.w.lock_view_only(ui.Button(
                         "Clear Collision Spheres", clicked_fn=self.w.camera.on_clear_collision_spheres))
                 # 고스트(InspectionCameraPreview) 시각화. 스펙 값 자체는 위
                 # "Load Object & Viewpoints" 에서 두 카메라가 공유한다.
@@ -50,54 +50,54 @@ class PreviewPanel:
                 with ui.HStack(height=22, spacing=6):
                     ui.Label("t", width=20)
                     self.slider_model = ui.SimpleFloatModel(0.0)
-                    self.slider = self.w._lock(ui.FloatSlider(self.slider_model, min=0.0, max=1.0))
+                    self.slider = self.w.lock(ui.FloatSlider(self.slider_model, min=0.0, max=1.0))
                     self.slider.model.add_value_changed_fn(self._on_slider)
                 self.status_label = ui.Label("t=0.00s / 0.00s  (nothing loaded)")
 
     def on_browse_csv(self):
         """Open Omni file picker pre-rooted at data/{object}/trajectory/."""
-        start_dir = self.w._start_dir_for(self.w._csv_path_model, "trajectory")
-        self.w._open_file_picker("Select trajectory CSV", self.w._csv_path_model,
+        start_dir = self.w.start_dir_for(self.w.csv_path_model, "trajectory")
+        self.w.open_file_picker("Select trajectory CSV", self.w.csv_path_model,
                                "CSV (*.csv)", ".csv", start_dir)
 
     def on_load(self):
-        csv = self.w._csv_path_model.get_value_as_string().strip()
+        csv = self.w.csv_path_model.get_value_as_string().strip()
         if not csv:
-            self.w._append_log("[preview] CSV path is empty")
+            self.w.log("[preview] CSV path is empty")
             return
         if not Path(csv).exists():
-            self.w._append_log(f"[preview] CSV not found: {csv}")
+            self.w.log(f"[preview] CSV not found: {csv}")
             return
-        if self.w._preview.load(csv):
+        if self.w.player.load(csv):
             self.update_slider_bounds()
             self.refresh_status()
 
     def on_play(self):
-        if not self.w._preview.loaded:
-            self.w._append_log("[preview] load a CSV first")
+        if not self.w.player.loaded:
+            self.w.log("[preview] load a CSV first")
             return
-        self.w._preview.play()
+        self.w.player.play()
 
     def on_pause(self):
-        self.w._preview.pause()
+        self.w.player.pause()
 
     def on_stop(self):
-        self.w._preview.stop()
+        self.w.player.stop()
         self._set_slider_value(0.0)
         self.refresh_status()
 
     def _on_slider(self, model):
         if self._updating_slider:
             return
-        if not self.w._preview.loaded:
+        if not self.w.player.loaded:
             return
-        self.w._preview.seek(model.get_value_as_float())
+        self.w.player.seek(model.get_value_as_float())
         self.refresh_status()
 
     def update_slider_bounds(self):
         if self.slider_model is None:
             return
-        duration = max(float(self.w._preview.state.duration), 1e-6)
+        duration = max(float(self.w.player.state.duration), 1e-6)
         if self.slider is not None:
             self.slider.min = 0.0
             self.slider.max = duration
@@ -122,8 +122,8 @@ class PreviewPanel:
         """
         if self.status_label is None:
             return
-        s = self.w._preview.state
-        if not self.w._preview.loaded:
+        s = self.w.player.state
+        if not self.w.player.loaded:
             self.status_label.text = "t=0.00s / 0.00s  (nothing loaded)"
             return
         # Find the nearest waypoint index for display.
@@ -137,10 +137,10 @@ class PreviewPanel:
 
     def step(self, dt: float):
         """Called from the simulation loop each frame."""
-        if self.w._preview.state.playing:
-            self.w._preview.step(dt)
+        if self.w.player.state.playing:
+            self.w.player.step(dt)
             if self.slider_model is not None:
-                self._set_slider_value(self.w._preview.state.t)
+                self._set_slider_value(self.w.player.state.t)
             self.refresh_status()
 
     # ------------------------------------------------------------------

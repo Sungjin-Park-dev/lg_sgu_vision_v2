@@ -29,16 +29,16 @@ class ScenePanel:
         아니다). 이 버튼은 그 숫자를 robot frame 으로 변환해 붙여넣기 좋게 찍어줄 뿐,
         파일은 쓰지 않는다.
         """
-        ui = self.w._ui
+        ui = self.w.ui
         frame = ui.CollapsableFrame("Scene (obstacles)", height=0, collapsed=True)
-        self.w._inspection_frames.append(frame)
+        self.w.inspection_frames.append(frame)
         with frame:
             with ui.VStack(spacing=4):
                 with ui.HStack(height=22, spacing=6):
                     ui.Label("Active scene", width=110)
-                    ui.Label(f"{self.w._scene}  (workcell/scenes/{self.w._scene}.yaml)")
+                    ui.Label(f"{self.w.scene_name}  (workcell/scenes/{self.w.scene_name}.yaml)")
                 with ui.HStack(height=28, spacing=6):
-                    self.w._lock(ui.Button("Log Selected Prim as YAML",
+                    self.w.lock(ui.Button("Log Selected Prim as YAML",
                                          clicked_fn=self.on_log_selected_prim_yaml))
 
     def on_log_selected_prim_yaml(self):
@@ -54,10 +54,10 @@ class ScenePanel:
             selection = omni.usd.get_context().get_selection()
             paths = list(selection.get_selected_prim_paths())
         except Exception as exc:      # Kit 버전마다 selection API 가 다르다 — 죽지 않고 안내만
-            self.w._append_log(f"[scene] selection API unavailable ({exc}) - check the Stage tree")
+            self.w.log(f"[scene] selection API unavailable ({exc}) - check the Stage tree")
             return
         if not paths:
-            self.w._append_log("[scene] select a prim in the viewport or Stage tree first.")
+            self.w.log("[scene] select a prim in the viewport or Stage tree first.")
             return
 
         stage = omni.usd.get_context().get_stage()
@@ -70,12 +70,12 @@ class ScenePanel:
         for path in paths:
             prim = stage.GetPrimAtPath(path)
             if not prim or not prim.IsValid():
-                self.w._append_log(f"[scene] {path}: not a valid prim")
+                self.w.log(f"[scene] {path}: not a valid prim")
                 continue
             bound = cache.ComputeWorldBound(prim)
             rng = bound.GetRange()
             if rng.IsEmpty():
-                self.w._append_log(f"[scene] {path}: no bbox (Xform-only prim?)")
+                self.w.log(f"[scene] {path}: no bbox (Xform-only prim?)")
                 continue
 
             m = bound.GetMatrix()
@@ -96,10 +96,10 @@ class ScenePanel:
             name = _SCENE_PRIM_NAME_RE.sub("_", prim.GetName()).strip("_").lower() or "obstacle"
             snippet = scene_config.obstacle_yaml_snippet(name, position, dims, rotation)
             if np.any(np.asarray(dims) <= 0.0):
-                self.w._append_log(f"[scene] {path}: zero-sized - prim may have no geometry")
+                self.w.log(f"[scene] {path}: zero-sized - prim may have no geometry")
             if urctl._is_under_root(str(path), urctl.STAGE_PATH) or \
                     urctl._is_under_root(str(path), GHOST_ROOT_PATH):
-                self.w._append_log(f"[scene] note: {path} is part of the robot, not an obstacle")
-            self.w._append_log(
-                f"[scene] {path} -> paste into obstacles: in workcell/scenes/{self.w._scene}.yaml\n"
+                self.w.log(f"[scene] note: {path} is part of the robot, not an obstacle")
+            self.w.log(
+                f"[scene] {path} -> paste into obstacles: in workcell/scenes/{self.w.scene_name}.yaml\n"
                 f"{snippet}")

@@ -2,7 +2,7 @@
 (center→up→center→down→center→left→center→right→center).
 
 입력(물체 pose, viewpoints h5)과 산출물이 놓이는 자리가 스캔과 같아서 Generate 패널 **안**에 산다 —
-build() 는 그 VStack 안에서 불린다. 재생/실행은 공용 Preview/Execute. 생성은 창의 _gen_runner 를 쓰므로
+build() 는 그 VStack 안에서 불린다. 재생/실행은 공용 Preview/Execute. 생성은 창의 gen_runner 를 쓰므로
 Generate 와 동시에 돌 수 없고, Cancel 버튼(_on_cancel_generate)이 그대로 듣는다.
 
 기준 궤적 칸(base_csv_model)은 Preview/Execute 의 CSV 칸과 일부러 따로 둔다: 그 칸은 "지금 재생·실행할
@@ -28,7 +28,8 @@ from common.config import PROJECT_ROOT   # 모듈 위치로 루트를 세지 않
 class TiltPanel:
     def __init__(self, window):
         self.w = window
-        self.base_csv_model = window._ui.SimpleStringModel("")
+        import omni.ui as ui          # 창의 ui 를 안 기다린다 — 생성 순서에 안 묶이게
+        self.base_csv_model = ui.SimpleStringModel("")
         self.btn_generate = None
         self.btn_cancel = None
         self.btn_fan = None
@@ -38,7 +39,7 @@ class TiltPanel:
 
     def build(self):
         """Generate 패널 안의 'Tilt options' 폴더와 버튼 두 줄 — 호출자가 그 VStack 안에서 부른다."""
-        ui = self.w._ui
+        ui = self.w.ui
         # Tilt: 스캔과 나란한 두 번째 궤적 생성기 — 모든 viewpoint 를 한 번씩 도는 대신
         # viewpoint 하나를 표면점 중심으로 공전한다(center→up→center→down→center→
         # left→center→right→center). 입력(물체 pose, viewpoints h5)과 산출물이 놓이는
@@ -50,16 +51,16 @@ class TiltPanel:
                 # 비어 있으면 스캔을 생성할 때 그 결과로 한 번 채워 준다.
                 with ui.HStack(height=22, spacing=6):
                     ui.Label("base trajectory", width=140)
-                    self.w._lock(ui.StringField(model=self.base_csv_model))
-                    self.w._lock(ui.Button("Browse...", width=90,
+                    self.w.lock(ui.StringField(model=self.base_csv_model))
+                    self.w.lock(ui.Button("Browse...", width=90,
                                          clicked_fn=self.on_browse_base))
                 with ui.HStack(height=22, spacing=6):
                     ui.Label("center row idx", width=140)
                     field = ui.IntField()
                     field.model.set_value(0)
-                    self.w._fields["tilt_index"] = field.model
-                    self.w._lock(field)
-                    self.w._lock(ui.Button("Highlight", width=90,
+                    self.w.fields["tilt_index"] = field.model
+                    self.w.lock(field)
+                    self.w.lock(ui.Button("Highlight", width=90,
                                          clicked_fn=self.on_highlight))
                 # 고른 행이 무엇인지는 로그가 아니라 여기서 바로 보여야 한다 —
                 # 번호를 바꿔가며 고르는 중에 로그를 뒤지게 만들 이유가 없다.
@@ -70,45 +71,45 @@ class TiltPanel:
                 # n 은 '중심 → 끝' 한쪽의 샘플 수(중심 포함)라 leg 당 새 포즈는 n-1 개다.
                 with ui.HStack(height=22, spacing=6):
                     ui.Label("pitch down/up deg", width=140)
-                    self.w._fields["tilt_pitch_min"] = self.w._num_field(-20.0)
-                    self.w._fields["tilt_pitch_max"] = self.w._num_field(20.0)
+                    self.w.fields["tilt_pitch_min"] = self.w.num_field(-20.0)
+                    self.w.fields["tilt_pitch_max"] = self.w.num_field(20.0)
                     ui.Label("n", width=12)
-                    self.w._fields["tilt_pitch_n"] = self.w._num_field(40, width=50)
+                    self.w.fields["tilt_pitch_n"] = self.w.num_field(40, width=50)
                 with ui.HStack(height=22, spacing=6):
                     ui.Label("roll left/right deg", width=140)
-                    self.w._fields["tilt_roll_min"] = self.w._num_field(-20.0)
-                    self.w._fields["tilt_roll_max"] = self.w._num_field(20.0)
+                    self.w.fields["tilt_roll_min"] = self.w.num_field(-20.0)
+                    self.w.fields["tilt_roll_max"] = self.w.num_field(20.0)
                     ui.Label("n", width=12)
-                    self.w._fields["tilt_roll_n"] = self.w._num_field(40, width=50)
+                    self.w.fields["tilt_roll_n"] = self.w.num_field(40, width=50)
                 for key in ("tilt_index", "tilt_pitch_min", "tilt_pitch_max",
                             "tilt_pitch_n", "tilt_roll_min", "tilt_roll_max",
                             "tilt_roll_n"):
-                    self.w._fields[key].add_value_changed_fn(self._refresh_fan)
+                    self.w.fields[key].add_value_changed_fn(self._refresh_fan)
                 # 행 번호와 기준 궤적 둘 중 하나만 바뀌어도 라벨은 낡는다.
-                self.w._fields["tilt_index"].add_value_changed_fn(
+                self.w.fields["tilt_index"].add_value_changed_fn(
                     self.refresh_row_label)
                 self.base_csv_model.add_value_changed_fn(
                     self.refresh_row_label)
                 self.refresh_row_label()
-                self.w._fields["tilt_num_seeds"] = self.w._row("num-seeds", 32)
-                self.w._fields["tilt_batch_size"] = self.w._row("ik-batch-size", 128)
-                self.w._fields["tilt_clamp"] = self.w._checkbox_row(
+                self.w.fields["tilt_num_seeds"] = self.w.row("num-seeds", 32)
+                self.w.fields["tilt_batch_size"] = self.w.row("ik-batch-size", 128)
+                self.w.fields["tilt_clamp"] = self.w.checkbox_row(
                     "clamp unreachable angles", True)
         with ui.HStack(height=28, spacing=6):
-            self.btn_generate = self.w._lock(ui.Button(
+            self.btn_generate = self.w.lock(ui.Button(
                 "Generate Tilt Motion", clicked_fn=self.on_generate))
-            self.btn_cancel = self.w._lock(ui.Button(
+            self.btn_cancel = self.w.lock(ui.Button(
                 "Cancel", clicked_fn=self.w.generate.on_cancel))
-        # 순수 시각화라 긴 작업 중에도 열어 둔다(_lock_view_only). 각도 입력칸은
+        # 순수 시각화라 긴 작업 중에도 열어 둔다(lock_view_only). 각도 입력칸은
         # 생성 입력이므로 그대로 잠긴다 — 도는 중에 바꾸면 화면과 실제가 갈린다.
         with ui.HStack(height=28, spacing=6):
-            self.btn_fan = self.w._lock_view_only(ui.Button(
+            self.btn_fan = self.w.lock_view_only(ui.Button(
                 "Show Tilt Fan", clicked_fn=self.on_toggle_fan))
-            self.w._lock_view_only(ui.Button("Clear Tilt Fan",
+            self.w.lock_view_only(ui.Button("Clear Tilt Fan",
                                            clicked_fn=self.on_clear_fan))
 
     def index(self) -> int:
-        return max(0, int(self.w._get_field("tilt_index", int)))
+        return max(0, int(self.w.field("tilt_index", int)))
 
     def base_csv(self) -> str:
         """Tilt 의 기준 궤적 경로. Preview/Execute 의 CSV 칸과 무관하다."""
@@ -176,8 +177,8 @@ class TiltPanel:
         행의 카메라 포즈를 이미 갖고 있어서(FK 산출) viewpoint 뿐 아니라 **보간으로 생긴 점,
         모션플래너가 만든 점**도 중심이 될 수 있다 — viewpoint h5 에는 그런 점이 없다.
 
-        기준 궤적은 Tilt 패널의 전용 칸(_tilt_base_csv_model)에서 온다. Preview/Execute 의
-        CSV 칸을 쓰지 않는 이유는 그 모델 선언부 주석 참고.
+        기준 궤적은 Tilt 패널의 전용 칸(base_csv_model)에서 온다. Preview/Execute 의
+        CSV 칸을 쓰지 않는 이유는 모듈 docstring 참고.
 
         부채꼴은 물체 프림 아래(로컬 좌표)에 그리므로, CSV 의 robot-frame 포즈를 그 궤적이
         계획될 때의 물체 배치(npz meta)로 나눠 로컬로 옮긴다.
@@ -189,14 +190,14 @@ class TiltPanel:
 
         csv = self.base_csv()
         if not csv or not Path(csv).exists():
-            self.w._append_log(f"[tilt] base trajectory not found: {csv!r} - "
+            self.w.log(f"[tilt] base trajectory not found: {csv!r} - "
                              "Browse one in Tilt options (or generate a scan first).")
             return None
         index = self.index()
         try:
             center_robot, kind, n_rows = load_trajectory_row(Path(csv), index)
         except (ValueError, IndexError) as exc:
-            self.w._append_log(f"[tilt] {exc}")
+            self.w.log(f"[tilt] {exc}")
             return None
         meta = load_trajectory_meta(Path(csv))
         from common import config as _cfg
@@ -216,7 +217,7 @@ class TiltPanel:
         stage = omni.usd.get_context().get_stage()
         target_prim = stage.GetPrimAtPath(TARGET_OBJECT_PRIM)
         if not target_prim or not target_prim.IsValid():
-            self.w._append_log("[tilt] no target object on stage - Load Object first.")
+            self.w.log("[tilt] no target object on stage - Load Object first.")
             return
         picked = self._center()
         if picked is None:
@@ -233,7 +234,7 @@ class TiltPanel:
             Gf.Vec3f(*(float(v) for v in center_local[:3, 3]))]))
         marker.CreateWidthsAttr(Vt.FloatArray([TILT_FAN_CENTER_WIDTH_M]))
         marker.CreateDisplayColorAttr(Vt.Vec3fArray([Gf.Vec3f(*TILT_LEG_COLORS["up"])]))
-        self.w._append_log(
+        self.w.log(
             f"[tilt] center = row {self.index()} / {n_rows - 1}  "
             f"[{kind}]  (yellow marker, WD={wd_m * 1000:.1f} mm)")
 
@@ -264,14 +265,14 @@ class TiltPanel:
         center, wd_m, _kind, _n_rows, _pos = picked
         target, legs = tilt_legs(
             center, wd_m,
-            pitch_min=float(self.w._get_field("tilt_pitch_min", float)),
-            pitch_max=float(self.w._get_field("tilt_pitch_max", float)),
-            pitch_n=max(2, int(self.w._get_field("tilt_pitch_n", int))),
-            roll_min=float(self.w._get_field("tilt_roll_min", float)),
-            roll_max=float(self.w._get_field("tilt_roll_max", float)),
-            roll_n=max(2, int(self.w._get_field("tilt_roll_n", int))))
+            pitch_min=float(self.w.field("tilt_pitch_min", float)),
+            pitch_max=float(self.w.field("tilt_pitch_max", float)),
+            pitch_n=max(2, int(self.w.field("tilt_pitch_n", int))),
+            roll_min=float(self.w.field("tilt_roll_min", float)),
+            roll_max=float(self.w.field("tilt_roll_max", float)),
+            roll_n=max(2, int(self.w.field("tilt_roll_n", int))))
         if not legs:
-            self.w._append_log("[tilt-fan] every leg angle is 0 deg - nothing to draw.")
+            self.w.log("[tilt-fan] every leg angle is 0 deg - nothing to draw.")
             return None
         return target, legs, center
 
@@ -282,9 +283,9 @@ class TiltPanel:
         if prims.is_prim_path_valid(scope):
             prims.delete_prim(scope)
             if log:
-                self.w._append_log(f"[tilt-fan] cleared {scope}")
+                self.w.log(f"[tilt-fan] cleared {scope}")
         elif log:
-            self.w._append_log("[tilt-fan] nothing to clear")
+            self.w.log("[tilt-fan] nothing to clear")
 
     def _draw_fan(self) -> bool:
         """부채꼴을 그린다: leg 별 호(arc) + waypoint 점 + 주시점으로 모이는 시선."""
@@ -294,12 +295,12 @@ class TiltPanel:
         stage = omni.usd.get_context().get_stage()
         target_prim = stage.GetPrimAtPath(TARGET_OBJECT_PRIM)
         if not target_prim or not target_prim.IsValid():
-            self.w._append_log("[tilt-fan] no target object on stage - Load Object first.")
+            self.w.log("[tilt-fan] no target object on stage - Load Object first.")
             return False
         try:
             fan = self._fan()
         except Exception as e:  # noqa: BLE001 — 파일/스키마 문제를 UI 로 보고
-            self.w._append_log(f"[tilt-fan] failed: {e}")
+            self.w.log(f"[tilt-fan] failed: {e}")
             return False
         if fan is None:
             return False
@@ -363,7 +364,7 @@ class TiltPanel:
         centre_marker.CreateWidthsAttr(Vt.FloatArray([TILT_FAN_CENTER_WIDTH_M]))
         centre_marker.CreateDisplayColorAttr(Vt.Vec3fArray([Gf.Vec3f(1.0, 0.15, 0.15)]))
 
-        self.w._append_log(
+        self.w.log(
             f"[tilt-fan] row #{self.index()}: {len(wp_pts)} waypoints, "
             f"{len(ray_counts)} view rays, deg [{', '.join(summary)}] under {scope_path}")
         return True
@@ -408,26 +409,26 @@ class TiltPanel:
         viewpoint 행뿐 아니라 보간·모션플래닝으로 생긴 행도 중심이 될 수 있고, 어떤 행인지는
         패널의 라벨과 로그에 함께 남는다.
 
-        _gen_runner 를 쓰므로 Generate 와 동시에 돌 수 없고, Cancel 버튼이 그대로 듣는다.
+        gen_runner 를 쓰므로 Generate 와 동시에 돌 수 없고, Cancel 버튼이 그대로 듣는다.
         성공하면 CSV 경로가 공용 칸에 들어가고 프리뷰가 자동 로드된다 — Generate 와 동일.
         """
-        if self.w._gen_runner.running:
-            self.w._append_log("[tilt] a generate/plan is already running")
+        if self.w.gen_runner.running:
+            self.w.log("[tilt] a generate/plan is already running")
             return
         picked = self._center()
         if picked is None:
             return
         _center, _wd, row_kind, n_rows, _pos = picked
         source_csv = self.base_csv()
-        obj = (self.w._current_object or "").strip()
+        obj = (self.w.current_object or "").strip()
         if not obj:
-            self.w._append_log("[tilt] no object is loaded - pick one and Load Object.")
+            self.w.log("[tilt] no object is loaded - pick one and Load Object.")
             return
-        _h5obj, n_vp = self.w.object.parse_h5_meta(self.w._h5_path_model.get_value_as_string().strip())
+        _h5obj, n_vp = self.w.object.parse_h5_meta(self.w.h5_path_model.get_value_as_string().strip())
 
         pose = self.w.object.read_world_pose()
         if pose is None:
-            self.w._append_log(
+            self.w.log(
                 "[tilt] no target object on stage - pick one in the Object dropdown "
                 "and click 'Load Object' first.")
             return
@@ -435,72 +436,72 @@ class TiltPanel:
 
         index = self.index()
         out_csv = self._output_path(obj, n_vp, index)
-        self.w._append_log(f"[tilt] centre = row {index} / {n_rows - 1} [{row_kind}] "
+        self.w.log(f"[tilt] centre = row {index} / {n_rows - 1} [{row_kind}] "
                          f"of {source_csv}")
 
         # anchor = 로봇의 현재 자세. tilt 는 팔 분기를 자유롭게 고를 수 있어서, 지금 있는
         # 자리에서 가장 가까운 분기로 시작해야 진입 이동(Move to Tilt Start)이 짧아진다.
         anchor = ""
         try:
-            current_q = self.w._sim_executor.current_joints()
+            current_q = self.w.executor.current_joints()
             anchor = " --anchor-joints=" + repr(",".join(f"{v:.6f}" for v in current_q))
         except Exception as exc:  # noqa: BLE001 — 로봇 미준비면 anchor 없이 진행
-            self.w._append_log(
+            self.w.log(
                 f"[tilt] no current joint state, continuing without an anchor: {exc}")
 
         pos_s = " ".join(f"{v:.6f}" for v in pos_robot)
         quat_s = " ".join(f"{v:.6f}" for v in quat_wxyz)
-        clamp = self.w._get_field("tilt_clamp", bool)
+        clamp = self.w.field("tilt_clamp", bool)
         shell = (
-            f"{self.w._uv} run --no-sync scripts/core/trajectory/tilt_motion.py "
+            f"{self.w.uv} run --no-sync scripts/core/trajectory/tilt_motion.py "
             f"--object {obj!r} --trajectory {source_csv!r} --row-index {index} "
             f"--object-position {pos_s} --object-quat {quat_s} "
-            f"--pitch-min {float(self.w._get_field('tilt_pitch_min', float)):.3f} "
-            f"--pitch-max {float(self.w._get_field('tilt_pitch_max', float)):.3f} "
-            f"--pitch-n {max(2, int(self.w._get_field('tilt_pitch_n', int)))} "
-            f"--roll-min {float(self.w._get_field('tilt_roll_min', float)):.3f} "
-            f"--roll-max {float(self.w._get_field('tilt_roll_max', float)):.3f} "
-            f"--roll-n {max(2, int(self.w._get_field('tilt_roll_n', int)))} "
-            f"--num-seeds {max(1, int(self.w._get_field('tilt_num_seeds', int)))} "
-            f"--batch-size {max(1, int(self.w._get_field('tilt_batch_size', int)))}"
+            f"--pitch-min {float(self.w.field('tilt_pitch_min', float)):.3f} "
+            f"--pitch-max {float(self.w.field('tilt_pitch_max', float)):.3f} "
+            f"--pitch-n {max(2, int(self.w.field('tilt_pitch_n', int)))} "
+            f"--roll-min {float(self.w.field('tilt_roll_min', float)):.3f} "
+            f"--roll-max {float(self.w.field('tilt_roll_max', float)):.3f} "
+            f"--roll-n {max(2, int(self.w.field('tilt_roll_n', int)))} "
+            f"--num-seeds {max(1, int(self.w.field('tilt_num_seeds', int)))} "
+            f"--batch-size {max(1, int(self.w.field('tilt_batch_size', int)))}"
             f"{'' if clamp else ' --no-clamp'}{anchor} "
             f"{self.w.speed.cli_args()} "
             f"--output {str(out_csv)!r}"
         )
 
-        self.w._set_busy(self.btn_cancel)
-        self.w._append_log(f"[tilt] output -> {out_csv}")
-        self.w._append_log("[tilt] $ " + shell)
+        self.w.set_busy(self.btn_cancel)
+        self.w.log(f"[tilt] output -> {out_csv}")
+        self.w.log("[tilt] $ " + shell)
         generated_csv_path: list[str] = []
 
         def on_line(line: str):
-            self.w._append_log(line)
+            self.w.log(line)
             m = CSV_PATH_RE.search(line)
             if m:
                 csv = m.group(1)
                 if not Path(csv).is_absolute():
                     csv = str(PROJECT_ROOT / csv)
-                self.w._csv_path_model.set_value(csv)
+                self.w.csv_path_model.set_value(csv)
                 generated_csv_path[:] = [csv]
-                self.w._append_log(f"[tilt] captured CSV: {csv}")
+                self.w.log(f"[tilt] captured CSV: {csv}")
 
         def on_exit(rc: int):
-            self.w._append_log(
-                f"[tilt] cancelled" if self.w._gen_runner.cancelled
+            self.w.log(
+                f"[tilt] cancelled" if self.w.gen_runner.cancelled
                 else f"[tilt] exit code = {rc}")
-            self.w._clear_busy()
+            self.w.clear_busy()
             if rc == 0 and generated_csv_path:
                 csv = generated_csv_path[0]
-                if self.w._preview.load(csv):
+                if self.w.player.load(csv):
                     self.w.preview.update_slider_bounds()
                     self.w.preview.refresh_status()
-                    self.w._append_log(f"[preview] auto-loaded tilt CSV: {csv}")
+                    self.w.log(f"[preview] auto-loaded tilt CSV: {csv}")
 
-        self.w._gen_runner.start(["bash", "-c", shell], cwd=PROJECT_ROOT,
+        self.w.gen_runner.start(["bash", "-c", shell], cwd=PROJECT_ROOT,
                                on_line=on_line, on_exit=on_exit)
 
     def on_browse_base(self):
         """Tilt 의 기준 궤적을 고른다 — Preview/Execute 의 CSV 칸은 건드리지 않는다."""
-        start_dir = self.w._start_dir_for(self.base_csv_model, "trajectory")
-        self.w._open_file_picker("Select base trajectory CSV (tilt centre)",
+        start_dir = self.w.start_dir_for(self.base_csv_model, "trajectory")
+        self.w.open_file_picker("Select base trajectory CSV (tilt centre)",
                                self.base_csv_model, "CSV (*.csv)", ".csv", start_dir)
