@@ -22,8 +22,7 @@ subscribes to /joint_states and drives the robot via ArticulationController.
 Prerequisite — USD prepared at workcell/robot/ur20_with_camera.usd
 (generated via Isaac Sim's URDF Importer GUI with proper articulation root).
 
-Usage:
-    uv run scripts/core/isaac/scene.py --object sample
+독립 실행은 없다 — 진입점은 apps/isaac_pipeline.py 다(이 모듈의 함수를 순서대로 부른다).
 
 Test with:
     ros2 topic pub /joint_states sensor_msgs/msg/JointState \
@@ -31,8 +30,7 @@ Test with:
         'wrist_1_joint','wrist_2_joint','wrist_3_joint'],
         position: [0.0, -1.57, 1.57, -1.57, -1.57, 0.0]}"
 
-Module API (used by isaac_pipeline.py):
-    parse_args() -> argparse.Namespace
+Module API (used by isaac_pipeline.py — CLI 인자 파싱은 그 앱이 한다):
     start_sim(headless=False) -> SimulationApp
     load_workcell(usd_path) -> None
     load_target_object(object_name) -> None
@@ -43,7 +41,6 @@ Module API (used by isaac_pipeline.py):
     build_sim_robot_graph(articulation_root) -> str                   # graph path
 """
 
-import argparse
 import sys
 from pathlib import Path
 
@@ -108,26 +105,6 @@ TABLE_USD_INTRINSIC_Z = 0.795
 MOUNT_XY_SCALE = 2.0
 TABLE_USD_BBOX_CENTER_X = 0.270
 TABLE_USD_BBOX_CENTER_Y = -0.002
-
-def parse_args(argv=None):
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--usd-path", type=Path, default=DEFAULT_USD,
-                        help=f"Robot USD path (default: {DEFAULT_USD.relative_to(PROJECT_ROOT)})")
-    parser.add_argument("--object", type=str, default=None,
-                        help="Object name to load workcell (e.g. 'sample')")
-    _scene_config.add_cli_argument(parser)
-    parser.add_argument("--mode", choices=["sim", "real"], default="sim",
-                        help="sim = Isaac-only, no live ROS traffic (default); "
-                             "real = mirror /joint_states + publish to the robot")
-    parser.add_argument("--pipeline-mode", choices=["inspection", "moveit"],
-                        default="inspection",
-                        help="Top-level mode (isaac_pipeline.py only). "
-                             "inspection = viewpoint/trajectory workflow (sim/real); "
-                             "moveit = drive robot from MoveIt via /isaac_joint_commands. "
-                             "Used by isaac_pipeline.py; ignored by this standalone core CLI.")
-    args, _ = parser.parse_known_args(argv)
-    return args
-
 
 def start_sim(headless: bool = False, enable_ros_bridge: bool = True):
     """Create SimulationApp, optionally enable ROS2 bridge, set camera view, return app."""
@@ -682,51 +659,3 @@ def build_sim_robot_graph(articulation_root: str) -> str:
         print(e)
 
     return SIM_ROBOT_GRAPH_PATH
-
-
-def main():
-    args = parse_args()
-
-    if not args.usd_path.exists():
-        sys.exit(
-            f"Robot USD not found: {args.usd_path}\n"
-            f"Import the URDF via Isaac Sim's URDF Importer GUI and save the USD\n"
-            f"to workcell/robot/ur20_with_camera.usd"
-        )
-
-    # 씬을 먼저 반영한다 — load_workcell 의 테이블 스케일과 장애물 스폰이 이 값을 읽는다.
-    _scene_config.apply_cli(args, _config)
-
-    simulation_app = start_sim(headless=False)
-
-    from isaacsim.core.api import SimulationContext
-    simulation_context = SimulationContext(stage_units_in_meters=1.0)
-
-    load_workcell(args.usd_path)
-    simulation_app.update()
-
-    load_target_object(args.object)
-    simulation_app.update()
-
-    articulation_root = find_articulation_root()
-    simulation_app.update()
-
-    inspection_cam = setup_inspection_camera()
-    if inspection_cam is not None:
-        simulation_app.update()
-
-    build_real_robot_graph(articulation_root, inspection_cam)
-    simulation_app.update()
-
-    simulation_context.initialize_physics()
-    simulation_context.play()
-
-    while simulation_app.is_running():
-        simulation_context.step(render=True)
-
-    simulation_context.stop()
-    simulation_app.close()
-
-
-if __name__ == "__main__":
-    main()

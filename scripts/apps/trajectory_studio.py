@@ -10,7 +10,7 @@ One browser tool that replicates isaac_pipeline.py Panels A/B/C without Isaac Si
       (transit=red / scan=green).
 
 The live IK reuses the shared robot_cfg / collision world / batch_collision_check
-(via live_ik.IKBackend), so a viewpoint that shows 0 collision-free reps here is exactly
+(via core.trajectory.ik_backend.IKBackend), so a viewpoint that shows 0 collision-free reps here is exactly
 the one GLNS will drop (cross-validation).
 
 생성은 headless 코어 스크립트를 서브프로세스로 돌린다(cuRobo 프로세스 분리). solve 가
@@ -28,7 +28,6 @@ trajectory/publish.py with the generated CSV.
 from __future__ import annotations
 
 import argparse
-import colorsys
 import re
 import sys
 import time
@@ -48,9 +47,11 @@ from common.data_paths import discover_objects, discover_results, discover_viewp
 from common.math_utils import wxyz_from_matrix  # noqa: E402
 from core import trajectory as PT  # noqa: E402
 from core.glns import decode_attr, read_result_hdf5  # noqa: E402
-from core.trajectory.live_ik import MAX_REP_SLIDER, RobotViz, IKBackend  # noqa: E402
+from core.trajectory.ik_backend import MAX_REP_SLIDER, IKBackend  # noqa: E402
 from core.viewpoint import load_viewpoints_hdf5  # noqa: E402
 from ui.runner import SubprocessRunner  # noqa: E402
+from ui.viser.colors import golden_color  # noqa: E402
+from ui.viser.robot_viz import RobotViz  # noqa: E402
 
 DATA_ROOT = PROJECT_ROOT / "data"
 OBJ_NODE = "/studio/object"          # 물체 이동 gizmo (mesh 는 자식 → 드래그하면 따라온다)
@@ -70,12 +71,6 @@ COLOR_REACH_FREE = (70, 210, 120)
 COLOR_REACH_BLOCKED = (224, 96, 88)
 COLOR_ROBOT_FREE = (170, 174, 184)
 COLOR_ROBOT_COLLIDE = (224, 96, 88)
-
-
-def _component_color(component_id: int) -> tuple[int, int, int]:
-    h = (component_id * 0.618033988749895) % 1.0
-    r, g, b = colorsys.hsv_to_rgb(h, 0.65, 0.95)
-    return int(255 * r), int(255 * g), int(255 * b)
 
 
 class TrajectoryStudio:
@@ -354,7 +349,7 @@ class TrajectoryStudio:
         labels = self.result["component_id"]
         for cid in sorted(int(x) for x in np.unique(labels) if x >= 0):
             indices = np.where(labels == cid)[0]
-            color = _component_color(cid)
+            color = golden_color(cid)
             self.layers["points"].append(self.server.scene.add_point_cloud(
                 f"/studio/viewpoints/c{cid}", cam[indices],
                 np.tile(np.asarray(color, dtype=np.uint8), (len(indices), 1)),

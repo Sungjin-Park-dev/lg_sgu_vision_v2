@@ -26,7 +26,7 @@ workcell/robot/ur20_with_camera_curobo.urdf                  ← 운동학의 �
 `resolve_robot_config()` 를 거치는 진입점: [pipeline.py](../../scripts/core/trajectory/pipeline.py),
 [check_ik.py](../../scripts/core/trajectory/check_ik.py),
 [glns/solve.py](../../scripts/core/glns/solve.py), [glns/verify.py](../../scripts/core/glns/verify.py),
-[live_ik.py](../../scripts/core/trajectory/live_ik.py).
+[robot_viz.py](../../scripts/ui/viser/robot_viz.py).
 `isaac_pipeline.py` 는 궤적 생성을 `uv run` 서브프로세스로 던지므로 결국 같은 경로를 탄다.
 
 ## 2. 파일별 역할

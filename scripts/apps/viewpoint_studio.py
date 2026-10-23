@@ -80,7 +80,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import colorsys
 import sys
 import threading
 import time
@@ -118,8 +117,9 @@ from core.viewpoint import (
     subset_viewpoints,
 )
 from core.viewpoint import brep, select, visibility
-from apps.studio_defects import DefectsPanel
-from apps.studio_scan import ScanPanel
+from ui.viser.colors import golden_colors
+from ui.viser.panels.defects import DefectsPanel
+from ui.viser.panels.scan_review import ScanPanel
 
 MESH_RGB = (180, 180, 180)
 SURFACE_RGB = (255, 255, 255)
@@ -230,22 +230,6 @@ class ViewpointEntry:
     path: Path
     object_name: str
     n: int
-
-
-def distinct_colors(n: int) -> list[tuple[int, int, int]]:
-    """n개의 시각적으로 구분되는 RGB 색을 생성한다.
-
-    황금비 hue 간격으로 인접 rank가 확실히 다른 색이 되게 하고, **색 재사용이 없어**
-    성분 수가 많아도 서로 다른 두 성분이 같은 색으로 보이지 않는다.
-    """
-    out: list[tuple[int, int, int]] = []
-    for i in range(max(n, 1)):
-        h = (i * 0.618033988749895) % 1.0      # 황금비 → 최대 분리
-        s = 0.62 + 0.23 * (i % 3) / 2.0        # 채도 변주
-        v = 0.98 - 0.18 * (i % 2)              # 명도 변주
-        r, g, b = colorsys.hsv_to_rgb(h, s, v)
-        out.append((int(r * 255), int(g * 255), int(b * 255)))
-    return out
 
 
 discover_objects = data_paths.discover_objects
@@ -1409,7 +1393,7 @@ class Studio:
             group_id = np.zeros(n, dtype=np.int32)
         group_order = np.unique(group_id)
 
-        palette = distinct_colors(len(group_order))  # 성분별 고유 색 (재사용 없음)
+        palette = golden_colors(len(group_order))  # 성분별 고유 색 (재사용 없음)
         group_colors = {int(g): palette[rank] for rank, g in enumerate(group_order)}
         for group in group_order:
             idx = np.where(group_id == group)[0]

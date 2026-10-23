@@ -1,6 +1,6 @@
 """data/{object}/ 아래 산출물 탐색 — 앱 드롭다운이 쓰는 목록 함수. numpy·h5py 없이 경로만.
 
-세 앱과 live_ik 가 각자 같은 glob 을 들고 있었다. 레이아웃은 docs/reference/data-formats.md.
+세 앱과 옛 live_ik 가 각자 같은 glob 을 들고 있었다. 레이아웃은 docs/reference/data-formats.md.
 """
 
 from __future__ import annotations

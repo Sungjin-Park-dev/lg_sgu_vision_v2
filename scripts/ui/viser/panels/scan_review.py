@@ -20,7 +20,6 @@ data/{object}/scan/{run}/ 을 보는 곳이다:
 
 from __future__ import annotations
 
-import colorsys
 import contextlib
 import json
 import threading
@@ -30,6 +29,7 @@ import numpy as np
 
 from common import config
 from common.math_utils import wxyz_from_matrix
+from ui.viser.colors import evenly_spaced_colors
 from core.reconstruction import sim, storage
 from core.reconstruction.pipeline import FusionParams, reconstruct, recon_report
 from core.reconstruction.segment import OBJECT, OBSTACLE, OUTSIDE, classify_pixels
@@ -43,11 +43,6 @@ POINT_STRIDE = 4                    # depth 픽셀 간격 — 1224×1024 / 16 �
 KEPT_POINTS_TOTAL = 300_000         # 브라우저로 보내는 점의 총량 상한
 REMOVED_POINTS_TOTAL = 100_000
 POINT_SIZE = 0.0015
-
-
-def _frame_colors(n: int) -> np.ndarray:
-    return np.array([[int(255 * c) for c in colorsys.hsv_to_rgb(i / max(n, 1), 0.75, 0.95)]
-                     for i in range(n)], dtype=np.uint8)
 
 
 class ScanPanel:
@@ -228,7 +223,7 @@ class ScanPanel:
 
     def _draw_cameras(self, names, poses, plan) -> None:
         srv, spec = self.studio.server, plan.camera
-        colors = _frame_colors(len(names))
+        colors = evenly_spaced_colors(len(names))
         for i, (name, T) in enumerate(zip(names, poses)):
             self._handles["camera"].append(srv.scene.add_camera_frustum(
                 f"/scan/frames/{name}/camera", fov=np.radians(spec.vfov_deg),
@@ -269,7 +264,7 @@ class ScanPanel:
         n = max(len(files), 1)
         caps = {"kept": KEPT_POINTS_TOTAL // n, "obstacle": REMOVED_POINTS_TOTAL // n,
                 "outside": REMOVED_POINTS_TOTAL // n}
-        colors = _frame_colors(len(files))
+        colors = evenly_spaced_colors(len(files))
         rng = np.random.default_rng(0)
         new = {"kept": [], "obstacle": [], "outside": []}
         for i, f in enumerate(files):

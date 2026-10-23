@@ -33,6 +33,7 @@ Usage:
 
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import os
@@ -4987,8 +4988,28 @@ class PipelineWindow:
 # Main
 # =============================================================================
 
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Isaac Pipeline — 배치·IK·궤적 생성·preview·publish")
+    parser.add_argument("--usd-path", type=Path, default=urctl.DEFAULT_USD,
+                        help=f"Robot USD path (default: {urctl.DEFAULT_USD.relative_to(PROJECT_ROOT)})")
+    parser.add_argument("--object", type=str, default=None,
+                        help="Object name to load workcell (e.g. 'sample')")
+    scene_config.add_cli_argument(parser)
+    parser.add_argument("--mode", choices=["sim", "real"], default="sim",
+                        help="sim = Isaac-only, no live ROS traffic (default); "
+                             "real = mirror /joint_states + publish to the robot")
+    parser.add_argument("--pipeline-mode", choices=["inspection", "moveit"],
+                        default="inspection",
+                        help="Top-level mode (isaac_pipeline.py only). "
+                             "inspection = viewpoint/trajectory workflow (sim/real); "
+                             "moveit = drive robot from MoveIt via /isaac_joint_commands. "
+                             "")
+    args, _ = parser.parse_known_args(argv)
+    return args
+
+
 def main():
-    args = urctl.parse_args()
+    args = parse_args()
     if not args.usd_path.exists():
         sys.exit(f"Robot USD not found: {args.usd_path}")
 
