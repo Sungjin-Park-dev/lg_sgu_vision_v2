@@ -92,3 +92,16 @@ HOME_TRANSITIONS = {
 MOVE_PLAN_STALE_TOL_RAD = np.deg2rad(0.5)
 MOVE_PLAN_OBJ_POS_TOL_M = 1e-3
 MOVE_PLAN_OBJ_QUAT_TOL = 1e-3
+
+# waypoint_kind 라벨 색 (omni.ui 0xAABBGGRR). Tilt 패널의 중심 행 라벨에 쓴다 —
+# 어떤 종류의 점을 중심으로 고르는지가 한눈에 보여야 한다.
+WAYPOINT_KIND_COLOR = {
+    "viewpoint": 0xFF66DD66,      # green  - 검사 자세 그 자체
+    "interpolated": 0xFF999999,   # grey   - 선형 보간으로 생긴 점
+    "planned": 0xFFEEAA55,        # blue   - 모션 플래너가 만든 점
+}
+WAYPOINT_KIND_COLOR_UNKNOWN = 0xFF8888CC   # 라벨 없는 옛 CSV / 읽기 실패
+
+
+
+CSV_PATH_RE = re.compile(r"CSV saved to (\S+)")

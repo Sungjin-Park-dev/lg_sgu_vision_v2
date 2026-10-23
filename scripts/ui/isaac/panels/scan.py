@@ -13,7 +13,6 @@ _preview·_pending_move(촬영이 로봇을 움직이므로 낡는 것들), _art
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Optional
 
 import numpy as np
