@@ -41,7 +41,6 @@ import re
 import shutil
 import sys
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -57,6 +56,9 @@ from common import scene_config  # noqa: E402
 from common import speed_model as _speed  # noqa: E402
 from common.data_paths import discover_objects  # noqa: E402
 from common.trajectory_csv import load_trajectory_csv  # noqa: E402
+from core.glns.commands import (  # noqa: E402  (numpy·cuRobo 없음 — Isaac 파이썬에서 안전)
+    IkCandidateOptions, check_ik_command, shell_chain, solve_command, verify_command,
+)
 from ui.runner import SubprocessRunner  # noqa: E402
 
 # 관절 이름·IK 상수·quaternion 유틸은 common 이 소유한다(numpy 만 — Isaac 번들 파이썬에서
@@ -79,541 +81,98 @@ WAYPOINT_KIND_COLOR = {
 }
 WAYPOINT_KIND_COLOR_UNKNOWN = 0xFF8888CC   # 라벨 없는 옛 CSV / 읽기 실패
 
+
+GHOST_ROOT_PATH = "/World/UR20_preview"
+# prim 이름 → 씬 YAML 의 장애물 이름(USD prim 규칙: 영문/숫자/_).
+_SCENE_PRIM_NAME_RE = re.compile(r"[^A-Za-z0-9_]")
+GHOST_USD_NAME = "ur20_with_camera_ghost.usd"
+
+# Trajectory controllers, gated by pipeline mode (only one active at a time):
+#   MoveIt (RViz move_group) → MOVEIT_CONTROLLER
+#   Inspection (publish_trajectory) → INSPECTION_CONTROLLER
+# 어느 것이 활성인지는 이 앱이 아니라 스택의 mode_gate.py 가 /looksgood/mode 를 보고 정한다.
+# 여기서는 Cancel 버튼의 goal 취소 대상 이름으로만 쓴다.
+MOVEIT_CONTROLLER = "scaled_joint_trajectory_controller"
+INSPECTION_CONTROLLER = "joint_trajectory_controller"
+
+# Matches scene.load_target_object (/World/{config.TARGET_OBJECT['name']}).
+TARGET_OBJECT_PRIM = "/World/target_object"
+# 도면 없는 복원(Scan Object 패널). 둘 다 최상위에 둔다 — target_object 밑에 두면 물체를 다시
+# 로드할 때(load_target_object 가 서브트리를 지운다) 같이 사라진다.
+SCAN_ROI_PRIM = "/World/ScanROI"
+SCAN_RECON_PRIM = "/World/ScanRecon"
+SCAN_RUN_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
+ARUCO_MARKER_PRIM = "/World/ArUcoMarkerPreview"
+ARUCO_MARKER_DEFAULT_SIZE_M = 0.05
+ARUCO_MARKER_THICKNESS_M = 0.001
+# ArUco marker pose input frames. Order is the ComboBox index.
+#   base_link = URDF·씬 YAML·cuRobo·Isaac 이 쓰는 프레임 (ROS REP-103)
+#   base      = UR 펜던트·RTDE·URScript, 그리고 그걸 쓰는 아루코 측정이 주는 프레임
+POSE_FRAMES = ("base_link (scene/URDF)", "base (UR pendant/ArUco)")
+
+VIEWPOINTS_ROOT_PRIM = f"{TARGET_OBJECT_PRIM}/Viewpoints"
+VIEWPOINTS_POINTS_PRIM = f"{VIEWPOINTS_ROOT_PRIM}/CameraPoints"
+VIEWPOINT_POINT_WIDTH_M = 0.008
+# Tilt 중심으로 고른 viewpoint 하나를 눈에 띄게 (크게 + 노랗게) 그리는 배율.
+VIEWPOINT_HIGHLIGHT_SCALE = 3.0
+COLLISION_SPHERES_SCOPE_NAME = "CuRoboCollisionSpheres"
+FOV_PLANE_SCOPE_NAME = "CameraFovPlane"
+FOV_PLANE_OUTLINE_WIDTH_M = 0.003
+FOV_PLANE_CENTERLINE_WIDTH_M = 0.002
+# Camera range: a grid of rays cast across the FOV from the optical origin,
+# drawn to where they actually hit the target object (ray-mesh intersection).
+CAMERA_RANGE_SCOPE_NAME = "CameraRangeRays"
+CAMERA_RANGE_GRID = 7  # N×N rays across the FOV
+CAMERA_RANGE_RAY_WIDTH_M = 0.0012
+CAMERA_RANGE_HIT_WIDTH_M = 0.003
+CAMERA_RANGE_UPDATE_DT = 0.05  # s between live re-casts (rays follow the camera)
+# Tilt 부채꼴 시각화. 물체의 로컬 프레임에 그린다(viewpoint 점들과 같은 자리) — 그러면
+# 기즈모로 물체를 옮겨도 USD 가 알아서 따라오고, robot/world 프레임 변환이 아예 필요 없다.
+TILT_FAN_SCOPE_NAME = "TiltFan"
+TILT_FAN_ARC_WIDTH_M = 0.0025
+TILT_FAN_WAYPOINT_WIDTH_M = 0.005
+TILT_FAN_RAY_WIDTH_M = 0.0010
+TILT_FAN_CENTER_WIDTH_M = 0.014
+# 시선을 waypoint 마다 그리면 부채꼴이 뭉개진다 — leg 당 이만큼만, 최대각은 반드시 포함.
+TILT_FAN_RAYS_PER_LEG = 7
+# leg 4개를 색으로 구분한다. 기존 씬 색과 뜻이 겹치지 않게 골랐다(viewpoint=cyan,
+# FOV=주황/노랑, range=초록, hit=빨강).
+TILT_LEG_COLORS = {
+    "up": (1.00, 0.85, 0.10),
+    "down": (0.60, 0.40, 1.00),
+    "left": (0.20, 0.70, 1.00),
+    "right": (1.00, 0.35, 0.60),
+}
+TILT_CENTER_COLOR = (1.00, 1.00, 1.00)
+
+# 충돌 스피어 시각화에서 주황으로 칠할 링크(그 외는 초록). ur20_with_camera.yml 이
+# 스피어를 가진 링크만 의미가 있다 — 지금은 camera_link 하나다.
+CAMERA_COLLISION_LINKS = {
+    "camera_link",
+}
+
+# Execute 패널의 HOME 이동. 각 leg 는 두 버튼이다: Plan 이 현재 자세 → 목표를 plan_move.py
+# 로 계획해 고스트에 올리고, Move 가 그 계획을 실행한다. 계획 없이는 움직이지 않는다.
+HOME_TRANSITIONS = {
+    "approach": {"goal": "scan start", "plan": "Plan to Start", "move": "Move to Start"},
+    "return": {"goal": "HOME", "plan": "Plan to HOME", "move": "Move to HOME"},
+}
+
+# Move 가 실행 직전에 "계획이 아직 유효한가" 를 재확인할 때 쓰는 허용 오차.
+# 관절 오차를 실행기의 1e-4 rad(무이동 판정)로 잡으면 sim articulation 의 정착 오차나
+# 실로봇 엔코더 노이즈에도 걸린다. 0.5° 면 실행기가 덧붙이는 직선이 최소 램프(0.5 s)
+# 안에 묻혀 무해하다 — _pending_move_ready 주석 참고.
+MOVE_PLAN_STALE_TOL_RAD = np.deg2rad(0.5)
+MOVE_PLAN_OBJ_POS_TOL_M = 1e-3
+MOVE_PLAN_OBJ_QUAT_TOL = 1e-3
+
 CSV_PATH_RE = re.compile(r"CSV saved to (\S+)")
 IK_H5_PATH_RE = re.compile(r"IK_SOLUTIONS_H5 (\S+)")      # check_ik.py 가 저장 경로를 찍는 줄
-
-
-
-# =============================================================================
-# Preview ghost — references a pre-built physics-free ghost USD.
-# PreviewPlayer poses link xforms via FK; we never touch PhysX at runtime.
-# =============================================================================
-
-@dataclass
-class GhostJoint:
-    """One revolute joint in the ghost's kinematic chain (parent → child)."""
-    name: str
-    parent_link_path: str
-    child_link_path: str
-    axis: np.ndarray              # 3-vec, unit
-    T_joint_in_parent: np.ndarray # 4x4, joint origin expressed in parent link frame
-    T_joint_in_child: np.ndarray  # 4x4, joint origin expressed in child  link frame
-
-
-def _np_from_pos_quat(pos, quat_wxyz) -> np.ndarray:
-    """4x4 numpy transform (column-vector convention) from (x,y,z) + (w,x,y,z)."""
-    T = np.eye(4)
-    T[:3, 3] = [pos[0], pos[1], pos[2]]
-    w, x, y, z = quat_wxyz
-    T[:3, :3] = np.array([
-        [1 - 2*(y*y + z*z),   2*(x*y - z*w),       2*(x*z + y*w)],
-        [2*(x*y + z*w),       1 - 2*(x*x + z*z),   2*(y*z - x*w)],
-        [2*(x*z - y*w),       2*(y*z + x*w),       1 - 2*(x*x + y*y)],
-    ])
-    return T
-
-
-def _axis_angle_4x4(axis: np.ndarray, angle: float) -> np.ndarray:
-    """Rodrigues 4x4 rotation about `axis` (unit) by `angle` (rad)."""
-    c, s = float(np.cos(angle)), float(np.sin(angle))
-    x, y, z = float(axis[0]), float(axis[1]), float(axis[2])
-    R = np.array([
-        [c + x*x*(1-c),     x*y*(1-c) - z*s, x*z*(1-c) + y*s],
-        [y*x*(1-c) + z*s,   c + y*y*(1-c),   y*z*(1-c) - x*s],
-        [z*x*(1-c) - y*s,   z*y*(1-c) + x*s, c + z*z*(1-c)],
-    ])
-    T = np.eye(4)
-    T[:3, :3] = R
-    return T
-
-
-def _gf_to_np(gf_mat) -> np.ndarray:
-    """Gf.Matrix4d (row-vector, translation in last row) → numpy 4x4 (column-vec)."""
-    arr = np.array([[gf_mat[r][c] for c in range(4)] for r in range(4)],
-                   dtype=np.float64)
-    return arr.T
-
-
-def _np_to_gf(np_mat: np.ndarray):
-    """numpy 4x4 (column-vec) → Gf.Matrix4d (row-vector)."""
-    from pxr import Gf
-    M = np_mat.T
-    return Gf.Matrix4d(
-        float(M[0,0]), float(M[0,1]), float(M[0,2]), float(M[0,3]),
-        float(M[1,0]), float(M[1,1]), float(M[1,2]), float(M[1,3]),
-        float(M[2,0]), float(M[2,1]), float(M[2,2]), float(M[2,3]),
-        float(M[3,0]), float(M[3,1]), float(M[3,2]), float(M[3,3]),
-    )
-
-
-def spawn_preview_ghost(usd_path: Path, ghost_root: str, position,
-                        joint_order: list,
-                        log: Callable[[str], None]):
-    """Reference the pre-built physics-free ghost USD and extract its FK chain.
-
-    The USD is already stripped (no rigid bodies, no articulation, no
-    collisions — see build_ghost_usd.py), so this function only does
-    USD-level work: reference, walk joint prims for chain info, hide.
-    Returns (base_link_path, chain).
-    """
-    from isaacsim.core.utils import prims
-    import omni.usd
-    from pxr import UsdGeom, UsdPhysics
-
-    prims.create_prim(
-        ghost_root, "Xform",
-        position=position,
-        usd_path=str(usd_path),
-    )
-
-    stage = omni.usd.get_context().get_stage()
-
-    # Joint prims are kept in the ghost USD (with jointEnabled=False) precisely
-    # so we can read body0/body1/axis/localPose to build the FK chain.
-    found: "dict[str, GhostJoint]" = {}
-    for prim in stage.Traverse():
-        p = str(prim.GetPath())
-        if not p.startswith(ghost_root):
-            continue
-        if not prim.IsA(UsdPhysics.RevoluteJoint):
-            continue
-        rj = UsdPhysics.RevoluteJoint(prim)
-        pn = prim.GetName()
-        match = next((n for n in joint_order if pn == n or pn.endswith(n)), None)
-        if match is None:
-            continue
-        b0 = rj.GetBody0Rel().GetTargets()
-        b1 = rj.GetBody1Rel().GetTargets()
-        if not b0 or not b1:
-            log(f"[ghost] joint {pn} missing body0/body1, skipping")
-            continue
-        axis_tok = rj.GetAxisAttr().Get() or "Z"
-        axis = np.array({"X": [1., 0., 0.], "Y": [0., 1., 0.], "Z": [0., 0., 1.]}[axis_tok])
-        p0 = rj.GetLocalPos0Attr().Get()
-        r0 = rj.GetLocalRot0Attr().Get()
-        p1 = rj.GetLocalPos1Attr().Get()
-        r1 = rj.GetLocalRot1Attr().Get()
-        pos0 = (float(p0[0]), float(p0[1]), float(p0[2])) if p0 else (0., 0., 0.)
-        pos1 = (float(p1[0]), float(p1[1]), float(p1[2])) if p1 else (0., 0., 0.)
-        rot0 = (float(r0.GetReal()), *(float(v) for v in r0.GetImaginary())) if r0 \
-               else (1., 0., 0., 0.)
-        rot1 = (float(r1.GetReal()), *(float(v) for v in r1.GetImaginary())) if r1 \
-               else (1., 0., 0., 0.)
-        found[match] = GhostJoint(
-            name=match,
-            parent_link_path=str(b0[0]),
-            child_link_path=str(b1[0]),
-            axis=axis,
-            T_joint_in_parent=_np_from_pos_quat(pos0, rot0),
-            T_joint_in_child=_np_from_pos_quat(pos1, rot1),
-        )
-
-    chain = [found[n] for n in joint_order if n in found]
-    if len(chain) != len(joint_order):
-        missing = [n for n in joint_order if n not in found]
-        raise RuntimeError(f"[ghost] missing joints under {ghost_root}: {missing}")
-    base_link_path = chain[0].parent_link_path
-
-    UsdGeom.Imageable(stage.GetPrimAtPath(ghost_root)).MakeInvisible()
-    log(f"[ghost] spawned at {ghost_root}: chain={len(chain)} joints rooted at "
-        f"{base_link_path}, starting hidden")
-    return base_link_path, chain
-
-
-def set_ghost_visible(ghost_root: str, visible: bool) -> None:
-    import omni.usd
-    from pxr import UsdGeom
-    stage = omni.usd.get_context().get_stage()
-    prim = stage.GetPrimAtPath(ghost_root)
-    if not prim or not prim.IsValid():
-        return
-    img = UsdGeom.Imageable(prim)
-    img.MakeVisible() if visible else img.MakeInvisible()
-
-
-# =============================================================================
-# Subprocess runner — threaded reader pushes lines to a Queue.
-# =============================================================================
-
-# =============================================================================
-# Direct Isaac executor — drives the real articulation in-process, without ROS.
-# =============================================================================
-
-class IsaacArticulationExecutor:
-    """Apply CSV joint targets directly to Isaac's UR20 articulation each frame."""
-
-    APPROACH_MAX_JOINT_VEL_RAD_S = 0.5
-    MIN_APPROACH_TIME_S = 0.5
-
-    def __init__(self, articulation_root: str, joint_names: list[str],
-                 log: Callable[[str], None]):
-        self._articulation_root = articulation_root
-        self._joint_names = joint_names
-        self._log = log
-        self._articulation = None
-        self._controller = None
-        self._indices = None
-        self._positions = np.zeros((0, len(joint_names)), dtype=np.float64)
-        self._times = np.zeros(0, dtype=np.float64)
-        self._elapsed = 0.0
-        self._running = False
-        self._on_done: Optional[Callable[[int], None]] = None
-
-    @property
-    def running(self) -> bool:
-        return self._running
-
-    def _initialize(self):
-        from isaacsim.core.prims import SingleArticulation
-
-        # Rebind on every execution because Stop/Play can recreate the physics view.
-        art = SingleArticulation(prim_path=self._articulation_root)
-        art.initialize()
-        indices = np.array(
-            [art.get_dof_index(name) for name in self._joint_names], dtype=np.int32,
-        )
-        if np.any(indices < 0):
-            raise RuntimeError(f"UR20 joint lookup failed: {indices.tolist()}")
-        self._articulation = art
-        self._controller = art.get_articulation_controller()
-        self._indices = indices
-
-    def start(self, csv_path: str, on_done: Optional[Callable[[int], None]] = None) -> bool:
-        try:
-            solutions, csv_times = load_trajectory_csv(csv_path)
-            current = self.current_joints()
-
-            relative_times = csv_times - csv_times[0]
-            start_diff = float(np.max(np.abs(solutions[0] - current)))
-            if start_diff > 1e-4:
-                approach_time = max(
-                    start_diff / self.APPROACH_MAX_JOINT_VEL_RAD_S,
-                    self.MIN_APPROACH_TIME_S,
-                )
-                self._positions = np.vstack([current, solutions])
-                self._times = np.concatenate([[0.0], approach_time + relative_times])
-            else:
-                self._positions = solutions
-                self._times = relative_times
-
-            self._elapsed = 0.0
-            self._running = True
-            self._on_done = on_done
-            self._apply_target(self._positions[0])
-            self._log(
-                f"[execute] Isaac in-process trajectory: {len(solutions)} CSV waypoints, "
-                f"duration={self._times[-1]:.2f}s"
-            )
-            return True
-        except Exception as exc:  # noqa: BLE001 — report runtime/Isaac API failures in UI
-            self._log(f"[execute] Isaac articulation start failed: {exc}")
-            self._running = False
-            self._on_done = None
-            return False
-
-    def _apply_target(self, q: np.ndarray):
-        from isaacsim.core.utils.types import ArticulationAction
-
-        self._controller.apply_action(ArticulationAction(
-            joint_positions=np.asarray(q, dtype=np.float64),
-            joint_indices=self._indices,
-        ))
-
-    def current_joints(self) -> np.ndarray:
-        """UR20 의 현재 관절값 (rad).
-
-        **두 run-mode 모두 여기서 읽는다.** sim 은 Isaac 이 곧 로봇이고, real 은
-        /RealRobotGraph 가 실로봇 /joint_states 를 이 articulation 으로 미러링한다
-        (apply_mode 참고) — 그래서 별도 ROS 구독 없이 실제 자세를 얻는다.
-        """
-        self._initialize()
-        q = np.asarray(
-            self._articulation.get_joint_positions(joint_indices=self._indices),
-            dtype=np.float64,
-        )
-        if q.shape != (len(self._joint_names),) or not np.all(np.isfinite(q)):
-            raise RuntimeError(f"invalid current UR20 joint state: {q}")
-        return q
-
-    def step(self, dt: float):
-        if not self._running:
-            return
-        self._elapsed = min(self._elapsed + max(float(dt), 0.0), float(self._times[-1]))
-        q = np.array([
-            np.interp(self._elapsed, self._times, self._positions[:, j])
-            for j in range(self._positions.shape[1])
-        ], dtype=np.float64)
-        self._apply_target(q)
-        if self._elapsed >= float(self._times[-1]):
-            self._running = False
-            callback, self._on_done = self._on_done, None
-            self._log("[execute] Isaac UR20 trajectory complete")
-            if callback is not None:
-                callback(0)
-
-    def cancel(self):
-        if not self._running:
-            return
-        self._running = False
-        self._on_done = None
-        self._log("[execute] Isaac trajectory cancelled; holding last target")
-
-    def hold(self, q: np.ndarray):
-        """PD 목표를 q 로 다시 쓴다(텔레포트 없음). 그래프가 관절을 놓는 순간 드라이브에
-        남아 있던 목표가 무엇이든 제자리(q = 방금 읽은 현재 자세)를 지키게 한다."""
-        if self._running:
-            return
-        try:
-            if self._controller is None:
-                self._initialize()
-            self._apply_target(np.asarray(q, dtype=np.float64))
-        except Exception as exc:  # noqa: BLE001 — 방어용이라 실패가 전환을 막으면 안 된다
-            self._log(f"[execute] hold failed: {exc}")
-
-
-# =============================================================================
-# Preview player — applies CSV waypoints to the ghost via FK.
-# =============================================================================
-
-@dataclass
-class PreviewState:
-    solutions: np.ndarray = field(default_factory=lambda: np.zeros((0, 6)))
-    times: np.ndarray = field(default_factory=lambda: np.zeros((0,)))
-    duration: float = 0.0
-    t: float = 0.0
-    playing: bool = False
-    dof_perm: Optional[list[int]] = None
-    # 이 재생기가 실제로 들고 있는 CSV. Preview 패널의 "CSV path" 칸과 다를 수 있다 —
-    # Plan to Start / Plan to HOME 은 그 칸을 스캔 궤적에 둔 채로(Execute Scan 이 계속
-    # 스캔을 실행해야 한다) 이동 계획만 고스트에 올린다. 그 어긋남이 화면에서 안 보이면
-    # 사람이 속으므로 상태 라벨이 이 값을 적는다(_refresh_status).
-    source: str = ""
-
-
-class PreviewPlayer:
-    """Animates the ghost UR20 by computing FK and writing each link's xformOp.
-
-    The ghost USD is physics-free; this class only does USD-level pose
-    writes. The real /World/UR20 articulation is never touched, so
-    GraphTickSwitch and any external /joint_states publisher keep running
-    independently.
-    """
-
-    def __init__(self, ghost_root_prim: str, base_link_path: str,
-                 chain: "list[GhostJoint]", log: Callable[[str], None]):
-        self._ghost_root = ghost_root_prim
-        self._base_link_path = base_link_path
-        self._chain = chain
-        self._log = log
-        self._state = PreviewState()
-
-    def load(self, csv_path: str) -> bool:
-        try:
-            solutions, times = load_trajectory_csv(csv_path)
-        except Exception as e:
-            self._log(f"[preview] CSV load failed: {e}")
-            return False
-        # CSV columns are already in JOINT_NAMES order (load_trajectory_csv),
-        # and the chain is built in that same order — no permutation needed.
-        self._state = PreviewState(
-            solutions=solutions,
-            times=times,
-            duration=float(times[-1] - times[0]),
-            t=0.0,
-            playing=False,
-            dof_perm=None,
-            source=csv_path,
-        )
-        self._log(
-            f"[preview] Loaded {len(solutions)} waypoints, "
-            f"duration={self._state.duration:.2f}s from {Path(csv_path).name}"
-        )
-        set_ghost_visible(self._ghost_root, True)
-        self._apply()
-        return True
-
-    @property
-    def loaded(self) -> bool:
-        return len(self._state.solutions) > 0
-
-    @property
-    def state(self) -> PreviewState:
-        return self._state
-
-    def play(self):
-        if not self.loaded:
-            return
-        if self._state.t >= self._state.duration:
-            self._state.t = 0.0
-        self._state.playing = True
-
-    def pause(self):
-        self._state.playing = False
-
-    def stop(self):
-        self._state.playing = False
-        self._state.t = 0.0
-        set_ghost_visible(self._ghost_root, False)
-
-    def seek(self, t: float):
-        if not self.loaded:
-            return
-        self._state.t = float(np.clip(t, 0.0, self._state.duration))
-        self._apply()
-
-    def step(self, dt: float):
-        if not self.loaded or not self._state.playing:
-            return
-        self._state.t += dt
-        if self._state.t >= self._state.duration:
-            self._state.t = self._state.duration
-            self._state.playing = False
-        self._apply()
-
-    def _apply(self):
-        if not self.loaded:
-            return
-        import omni.usd
-        from pxr import UsdGeom
-
-        sol, times = self._state.solutions, self._state.times
-        t = self._state.t + times[0]
-        q = np.array(
-            [np.interp(t, times, sol[:, j]) for j in range(sol.shape[1])],
-            dtype=np.float64,
-        )
-
-        stage = omni.usd.get_context().get_stage()
-        base_prim = stage.GetPrimAtPath(self._base_link_path)
-        if not base_prim.IsValid():
-            self._log(f"[fk] base link invalid: {self._base_link_path}")
-            return
-
-        parent_world = _gf_to_np(
-            UsdGeom.Xformable(base_prim).ComputeLocalToWorldTransform(0.0)
-        )
-
-        for j_idx, joint in enumerate(self._chain):
-            angle = float(q[j_idx])
-            # USD physics joint constraint:
-            #   body0_world @ T_joint_in_parent @ R(axis, angle)
-            #     == body1_world @ T_joint_in_child
-            child_world = (
-                parent_world
-                @ joint.T_joint_in_parent
-                @ _axis_angle_4x4(joint.axis, angle)
-                @ np.linalg.inv(joint.T_joint_in_child)
-            )
-
-            child_prim = stage.GetPrimAtPath(joint.child_link_path)
-            if not child_prim.IsValid():
-                continue
-
-            usd_parent = child_prim.GetParent()
-            if usd_parent and usd_parent.IsValid():
-                pw = _gf_to_np(
-                    UsdGeom.Xformable(usd_parent).ComputeLocalToWorldTransform(0.0)
-                )
-                local_T = np.linalg.inv(pw) @ child_world
-            else:
-                local_T = child_world
-
-            xform = UsdGeom.Xformable(child_prim)
-            xform.ClearXformOpOrder()
-            op = xform.AddTransformOp(opSuffix="ghostFK")
-            op.Set(_np_to_gf(local_T))
-
-            parent_world = child_world
-
-
-# =============================================================================
-# Action Graph enable/disable — probe both API surfaces.
-# =============================================================================
-
-class GraphTickSwitch:
-    """그래프의 OnPlaybackTick 을 껐다 켜서 그래프가 관절을 쓰는 것을 막는다.
-
-    /RealRobotGraph 와 /SimRobotGraph 에 하나씩 붙는다 — 둘 다 ArticulationController 를
-    갖고 있어서 동시에 tick 하면 같은 관절을 두고 싸운다. 정확히 하나만 돌게 하는 게 이 스위치다.
-    """
-
-    def __init__(self, graph_path: str, log: Callable[[str], None]):
-        self._graph_path = graph_path
-        self._log = log
-        self._mode: Optional[str] = None  # "node" | "evaluator" | None (no-op)
-
-    def _probe(self) -> str:
-        import omni.graph.core as og
-        try:
-            node = og.Controller.node(f"{self._graph_path}/OnPlaybackTick")
-            if node is not None and hasattr(node, "set_disabled"):
-                return "node"
-        except Exception:
-            pass
-        try:
-            attr = og.Controller.attribute(f"{self._graph_path}.evaluator:enabled")
-            if attr is not None:
-                return "evaluator"
-        except Exception:
-            pass
-        return "noop"
-
-    def set_node_disabled(self, node_name: str, disabled: bool):
-        """그래프 안의 노드 하나만 끄고 켠다(OnPlaybackTick 이 아니라 예: ArticulationController).
-
-        그래프는 tick 하되 관절에는 쓰지 않는 상태를 만들 때 쓴다 — 구독 큐에 쌓인 묵은
-        명령을 흘려보내는 동안. 실패해도 죽지 않고 로그만 남긴다(best-effort).
-        """
-        import omni.graph.core as og
-        try:
-            node = og.Controller.node(f"{self._graph_path}/{node_name}")
-            node.set_disabled(bool(disabled))
-        except Exception as e:  # noqa: BLE001
-            self._log(f"[graph] {node_name} disable={disabled} failed: {e}")
-
-    def set_active(self, active: bool):
-        """active=False → graph stops driving joints; active=True → resume."""
-        if self._mode is None:
-            self._mode = self._probe()
-            self._log(f"[graph] disable mode = {self._mode}")
-        if self._mode == "noop":
-            return
-        import omni.graph.core as og
-        try:
-            if self._mode == "node":
-                node = og.Controller.node(f"{self._graph_path}/OnPlaybackTick")
-                node.set_disabled(not active)
-            elif self._mode == "evaluator":
-                og.Controller.set(
-                    og.Controller.attribute(f"{self._graph_path}.evaluator:enabled"),
-                    bool(active),
-                )
-        except Exception as e:
-            self._log(f"[graph] toggle failed: {e}")
-
-
-# =============================================================================
-# Omni UI window
-# =============================================================================
-
-def clear_artic_commands(*graph_paths: str) -> None:
-    """Empty the ArticulationController command inputs of the given graphs.
-
-    Used whenever a graph (re)starts driving the robot — on pipeline-mode switch
-    and on Stop/Play — so a stale retained /isaac_joint_commands (or /joint_states)
-    value is not re-applied, which would snap the robot instead of leaving it at
-    its current/reset pose. Mirrors start_isaac_sim_ur20.py's clear behavior.
-    """
-    import omni.graph.core as og
-    for gp in graph_paths:
-        for attr in ("jointNames", "positionCommand"):
-            try:
-                og.Controller.set(
-                    og.Controller.attribute(f"{gp}/ArticulationController.inputs:{attr}"),
-                    [],
-                )
-            except Exception:  # noqa: BLE001 — best effort
-                pass
+# UI 가 아닌 Isaac 런타임 조각은 core/isaac 이 든다(ghost·preview·executor·graph).
+from core.isaac.executor import IsaacArticulationExecutor  # noqa: E402
+from core.isaac.ghost import GhostJoint, np_from_pos_quat, np_to_gf, spawn_preview_ghost  # noqa: E402
+from core.isaac.graph import GraphTickSwitch, clear_artic_commands  # noqa: E402
+from core.isaac.preview import PreviewPlayer  # noqa: E402
 
 
 class PipelineWindow:
@@ -1895,7 +1454,7 @@ class PipelineWindow:
 
         Generate 와 나눠 둔 이유: 이건 물체·viewpoint 당 한 번만 하면 되는 일이고, 산출된
         h5 를 여러 번의 Generate 가 재사용한다. **단, 재사용은 아래 옵션이 그대로일 때만
-        일어난다** — 값이 바뀌면 Generate 가 IK 를 다시 푼다(_ik_candidate_tokens 가 같은
+        일어난다** — 값이 바뀌면 Generate 가 IK 를 다시 푼다(_ik_options 가 같은
         값을 solve.py 에 그대로 넘긴다).
         """
         ui = self._ui
@@ -2295,36 +1854,27 @@ class PipelineWindow:
     def _ik_batch(self) -> int:
         return max(1, int(self._get_field("glns_ik_batch_size", int)))
 
-    def _ik_candidate_tokens(self) -> list:
-        """roll/tilt/dedup/num-seeds/ik-seed CLI 토큰 — Check and Save IK 와 Generate 가
-        공유한다. 두 쪽이 같은 값을 넘겨야 저장된 IK(ik_*.h5)가 그대로 재사용된다. IK 배치
-        크기는 결과에 영향이 없고 스크립트별 플래그명이 달라(--batch-size vs --ik-batch-size)
-        여기 넣지 않고 호출자가 붙인다."""
-        toks: list[str] = []
-        if self._get_field("glns_roll_augment", bool):
-            toks.append("--roll-augment")
-            toks += ["--roll-step-deg", str(float(self._get_field("glns_roll_step", float)))]
-        if self._get_field("glns_tilt_augment", bool):
-            toks.append("--tilt-augment")
-            toks.append("--tilt-angles-deg")
-            toks += [str(float(x)) for x in self._get_field("glns_tilt_angles", str).split()]
-            toks += ["--tilt-azimuths", str(max(1, int(self._get_field("glns_tilt_azimuths", int))))]
-        if not self._get_field("glns_dedup", bool):
-            toks.append("--no-dedup")
-        else:
-            toks += ["--dedup-rad", str(float(self._get_field("glns_dedup_rad", float)))]
-        toks += ["--num-seeds", str(max(1, int(self._get_field("glns_num_seeds", int))))]
-        toks += ["--ik-seed", str(IK_RANDOM_SEED)]
-        # 저장 IK 재사용 조건에는 안 들어간다(파일은 전체 해를 담고, 아래 둘은 읽을 때 건다).
-        # NB: --base-ref=<v> (등호). 음수면 argparse 가 옵션으로 오인한다.
+    def _ik_options(self) -> IkCandidateOptions:
+        """Solve IK 패널의 IK 후보 옵션 — Check and Save IK 와 Generate 가 공유한다. 두 쪽이
+        같은 값을 넘겨야 저장된 IK(ik_*.h5)가 그대로 재사용된다. 토큰 조립은
+        core.glns.commands 가 한다(trajectory_studio 와 같은 함수)."""
+        # base-ref/front-reach 는 저장 IK 재사용 조건에 안 들어간다(파일은 전체 해를 담고, 둘은 읽을 때 건다).
+        base_ref = None
         try:
-            base_now = float(self._sim_executor.current_joints()[0])
-            toks.append(f"--base-ref={base_now:.6f}")
+            base_ref = float(self._sim_executor.current_joints()[0])
         except Exception as exc:  # noqa: BLE001 — 로봇 미준비면 표현 고정 없이 진행
             self._append_log(f"[ik] no current joint state, base representation not pinned: {exc}")
-        if self._get_field("glns_front_reach", bool):
-            toks += ["--front-reach-deg", "90"]
-        return toks
+        return IkCandidateOptions(
+            roll_augment=bool(self._get_field("glns_roll_augment", bool)),
+            roll_step_deg=float(self._get_field("glns_roll_step", float)),
+            tilt_augment=bool(self._get_field("glns_tilt_augment", bool)),
+            tilt_angles_deg=tuple(float(x) for x in self._get_field("glns_tilt_angles", str).split()),
+            tilt_azimuths=max(1, int(self._get_field("glns_tilt_azimuths", int))),
+            dedup=bool(self._get_field("glns_dedup", bool)),
+            dedup_rad=float(self._get_field("glns_dedup_rad", float)),
+            num_seeds=max(1, int(self._get_field("glns_num_seeds", int))),
+            ik_seed=IK_RANDOM_SEED, base_ref=base_ref,
+            front_reach_deg=90.0 if self._get_field("glns_front_reach", bool) else None)
 
     def _on_load_object(self):
         """Load/replace object geometry, then apply the selected placement mode.
@@ -2946,19 +2496,10 @@ class PipelineWindow:
         )
         # 색칠용 JSON 은 임시. IK 후보는 data/{object}/ik/{N}/ 에 옵션(roll/tilt/dedup)별
         # 파일로 저장되고(check_ik 가 경로를 정한다), Generate 가 같은 옵션·물체 pose 면 재사용한다.
-        cmd = [
-            self._uv, "run", "scripts/core/trajectory/check_ik.py",
-            "--object", obj,
-            "--viewpoints", h5,
-            "--output", str(result_path),
-        ]
-        if n_vp is not None:
-            cmd += ["--num-viewpoints", str(n_vp)]
-        cmd += self._ik_candidate_tokens()
-        cmd += ["--batch-size", str(self._ik_batch())]
-        cmd += ["--scene", self._scene]
-        cmd += ["--object-position", *(f"{v:.6f}" for v in pos_robot)]
-        cmd += ["--object-quat", *(f"{v:.6f}" for v in quat_wxyz)]
+        cmd = check_ik_command(
+            object_name=obj, viewpoints_h5=h5, scene=self._scene,
+            object_position=pos_robot, object_quat_wxyz=quat_wxyz, ik=self._ik_options(),
+            batch_size=self._ik_batch(), output_h5=result_path, num_viewpoints=n_vp, uv=self._uv)
 
         self._set_busy(self._btn_cancel_ik)
         self._append_log("[ik] $ " + " ".join(cmd))
@@ -3711,7 +3252,7 @@ class PipelineWindow:
         frame = UsdGeom.Xform.Define(stage, f"{frame_root}/{link_name}")
         xf = UsdGeom.Xformable(frame)
         xf.ClearXformOpOrder()
-        xf.AddTransformOp(opSuffix="urdfFixedFrame").Set(_np_to_gf(T_anchor_link))
+        xf.AddTransformOp(opSuffix="urdfFixedFrame").Set(np_to_gf(T_anchor_link))
         return frame.GetPrim()
 
     def _delete_collision_spheres(self, log: bool):
@@ -3845,16 +3386,11 @@ class PipelineWindow:
         # stdout; verify prints the joined CSV path last for preview/publish capture.
         hops = max(1, int(self._get_field("glns_hops", int)))
         max_candidates = max(1, int(self._get_field("glns_max_candidates", int)))
-        # 공유 IK 후보 옵션(Check and Save IK 와 동일) — 같으면 저장 IK 를 재사용한다.
-        augment = (f" {' '.join(self._ik_candidate_tokens())}"
-                   f" --ik-batch-size {self._ik_batch()}"
-                   f" --max-candidates-per-viewpoint {max_candidates}")
-        ik_pick = self._ik_h5_model.get_value_as_string().strip()
+        ik_pick = self._ik_h5_model.get_value_as_string().strip() or None
         if ik_pick:
             if not Path(ik_pick).exists():
                 self._append_log(f"[generate] IK solutions file not found: {ik_pick}")
                 return
-            augment += f" --ik-solutions {ik_pick!r}"
             self._append_log(f"[generate] IK solutions: {ik_pick}")
         else:
             self._append_log("[generate] IK solutions: newest saved file matching the Solve IK "
@@ -3865,23 +3401,18 @@ class PipelineWindow:
         # solution_<stamp>.h5 와 trajectory_<stamp>.csv 가 짝이라 어느 해에서 나온 궤적인지
         # 이름만으로 보인다(npz meta 의 source_solution 도 같은 말을 한다).
         stamp = _config.run_stamp()
-        det_h5 = str(_config.get_solution_path(obj, n_vp, stamp=stamp))
-        trajectory_dir = str(Path(det_h5).parent)
-        pos_s = " ".join(f"{v:.6f}" for v in pos_robot)
-        quat_s = " ".join(f"{v:.6f}" for v in quat_wxyz)
-        shell = (
-            f"{self._uv} run --no-sync scripts/core/glns/solve.py "
-            f"--object {obj!r} --viewpoints {h5!r} "
-            f"--scene {self._scene!r} "
-            f"--object-position {pos_s} --object-quat {quat_s} "
-            f"--delaunay-expand-hops {hops}{augment} --output {det_h5!r} "
-            f"&& {self._uv} run --no-sync scripts/core/glns/verify.py "
-            f"--result {det_h5!r} --join --require-full-coverage --spacing {spacing} "
-            f"--no-home-bracket --output-dir {trajectory_dir!r} --tag {stamp} "
-            # 속도는 solve 가 아니라 verify 가 CSV 에 굽는다 — 여기에만 붙인다.
-            f"{self._timing_cli_args()}"
-        )
-        cmd = ["bash", "-c", shell]
+        det_h5 = _config.get_solution_path(obj, n_vp, stamp=stamp)
+        # 공유 IK 후보 옵션(Check and Save IK 와 동일) — 같으면 저장 IK 를 재사용한다.
+        solve = solve_command(
+            object_name=obj, viewpoints_h5=h5, scene=self._scene,
+            object_position=pos_robot, object_quat_wxyz=quat_wxyz, hops=hops,
+            ik=self._ik_options(), ik_batch_size=self._ik_batch(), max_candidates=max_candidates,
+            output_h5=det_h5, ik_solutions=ik_pick, uv=self._uv)
+        # 속도는 solve 가 아니라 verify 가 CSV 에 굽는다 — 여기에만 붙인다.
+        verify = verify_command(
+            result_h5=det_h5, output_dir=det_h5.parent, spacing=spacing, tag=stamp,
+            timing_args=self._timing_cli_args().split(), uv=self._uv)
+        cmd = ["bash", "-c", shell_chain(solve, verify)]
 
         self._set_busy(self._btn_cancel_gen)
         self._append_log("[generate] $ " + " ".join(cmd))
@@ -4336,7 +3867,7 @@ class PipelineWindow:
 
         obj_pose = np.eye(4, dtype=np.float64)
         if "object_position" in meta and "object_quat_wxyz" in meta:
-            obj_pose = _np_from_pos_quat(meta["object_position"], meta["object_quat_wxyz"])
+            obj_pose = np_from_pos_quat(meta["object_position"], meta["object_quat_wxyz"])
         center_local = np.linalg.inv(obj_pose) @ center_robot
         return center_local, wd_m, kind, n_rows, center_robot[:3, 3]
 

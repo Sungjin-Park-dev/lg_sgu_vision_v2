@@ -23,6 +23,13 @@ from .ik_store import (
     load_ik_solutions,
     save_ik_solutions,
 )
+from .commands import (
+    IkCandidateOptions,
+    check_ik_command,
+    shell_chain,
+    solve_command,
+    verify_command,
+)
 from .storage import (
     decode_and_validate_tour,
     decode_attr,

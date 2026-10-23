@@ -30,13 +30,11 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-import time
 from pathlib import Path
 
 import numpy as np
 import torch
 import trimesh
-import viser
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_ROOT = PROJECT_ROOT / "scripts"
@@ -46,10 +44,13 @@ from common import config, scene_config  # noqa: E402
 from common.data_paths import discover_objects, discover_results, discover_viewpoints  # noqa: E402
 from common.math_utils import wxyz_from_matrix  # noqa: E402
 from core import trajectory as PT  # noqa: E402
-from core.glns import decode_attr, read_result_hdf5  # noqa: E402
+from core.glns import (  # noqa: E402
+    IkCandidateOptions, decode_attr, read_result_hdf5, solve_command, verify_command,
+)
 from core.trajectory.ik_backend import MAX_REP_SLIDER, IKBackend  # noqa: E402
 from core.viewpoint import load_viewpoints_hdf5  # noqa: E402
 from ui.runner import SubprocessRunner  # noqa: E402
+from ui.viser.app import ViserApp  # noqa: E402
 from ui.viser.colors import golden_color  # noqa: E402
 from ui.viser.robot_viz import RobotViz  # noqa: E402
 
@@ -585,35 +586,25 @@ class TrajectoryStudio:
         wxyz = np.asarray(self.obj_gizmo.wxyz, dtype=float)
         n = self._num_viewpoints()
         vp = str(self._vp_path)
-        pos_s = " ".join(f"{v:.6f}" for v in pos)
-        quat_s = " ".join(f"{v:.6f}" for v in wxyz)
         # 생성 서브프로세스가 자체 cuRobo 를 띄우기 전에 캐시된 VRAM 반납(co-residency 완화).
         torch.cuda.empty_cache()
         self._pending_out = None
 
         hops = max(1, int(round(self.expand_hops.value)))
-        augment = ""
-        if self.roll_augment.value:
-            augment += " --roll-augment"
-        if self.tilt_augment.value:
-            angles = " ".join(str(float(x)) for x in self.tilt_angles.value.split())
-            augment += (f" --tilt-augment --tilt-angles-deg {angles}"
-                        f" --tilt-azimuths {int(round(self.tilt_azimuths.value))}")
-        augment += f" --max-candidates-per-viewpoint {int(round(self.max_candidates.value))}"
-        ik_num_seeds = max(1, int(round(self.ik_num_seeds.value)))
-        ik_batch_size = max(1, int(round(self.ik_batch_size.value)))
-        ik_options = (f" --num-seeds {ik_num_seeds} --ik-batch-size {ik_batch_size}"
-                      f" --ik-seed {PT.IK_RANDOM_SEED}")
+        ik = IkCandidateOptions(
+            roll_augment=bool(self.roll_augment.value),
+            tilt_augment=bool(self.tilt_augment.value),
+            tilt_angles_deg=tuple(float(x) for x in self.tilt_angles.value.split()),
+            tilt_azimuths=int(round(self.tilt_azimuths.value)),
+            num_seeds=max(1, int(round(self.ik_num_seeds.value))), ik_seed=PT.IK_RANDOM_SEED)
+        ik_num_seeds, ik_batch_size = ik.num_seeds, max(1, int(round(self.ik_batch_size.value)))
         det_h5 = config.get_solution_path(obj, n)
         det_h5.parent.mkdir(parents=True, exist_ok=True)
-        shell = (
-            f"uv run --no-sync scripts/core/glns/solve.py "
-            f"--object {obj} --viewpoints '{vp}' "
-            f"--scene {config.ACTIVE_SCENE} "
-            f"--object-position {pos_s} --object-quat {quat_s} "
-            f"--delaunay-expand-hops {hops}{augment}{ik_options} --output '{det_h5}'"
-        )
-        cmd = ["bash", "-c", shell]
+        cmd = solve_command(
+            object_name=obj, viewpoints_h5=vp, scene=config.ACTIVE_SCENE,
+            object_position=pos, object_quat_wxyz=wxyz, hops=hops, ik=ik,
+            ik_batch_size=ik_batch_size,
+            max_candidates=int(round(self.max_candidates.value)), output_h5=det_h5)
         self._pending_out = det_h5
         self._pending_kind = "glns_solve"
         self._log(f"▶ GLNS solve @ pos={np.round(pos, 3).tolist()}, hops={hops}, "
@@ -646,12 +637,7 @@ class TrajectoryStudio:
         torch.cuda.empty_cache()
         self._pending_out = result_path
         self._pending_kind = "glns_motion"
-        cmd = [
-            "uv", "run", "--no-sync", "scripts/core/glns/verify.py",
-            "--result", str(result_path), "--join", "--require-full-coverage",
-            "--no-home-bracket", "--spacing", str(spacing),
-            "--output-dir", str(output_dir),
-        ]
+        cmd = verify_command(result_h5=result_path, output_dir=output_dir, spacing=spacing)
         self._log(f"▶ Scan motion planning (no HOME) @ {result_path.name}, sp={spacing}, "
                   f"output={output_dir} …")
         self._set_buttons_enabled(False)
@@ -1073,25 +1059,17 @@ def main():
         results[str(path)] = path
         initial_result = str(path)
 
-    server = viser.ViserServer(host=args.host, port=args.port)
-    server.gui.configure_theme(control_layout="collapsible", dark_mode=True)
-    server.scene.set_up_direction("+z")
-    server.scene.add_grid(
-        "/grid", width=2.0, height=2.0, plane="xy", cell_size=0.1, section_size=0.5,
-    )
+    app = ViserApp(args.host, args.port, grid=(2.0, 2.0, 0.1, 0.5))
+    print(f"[trajectory_studio] 초기화 중 (object={initial_object}) — cuRobo IK warmup…", flush=True)
+    studio = TrajectoryStudio(app.server, objects, initial_object, results, initial_result)
+    print(f"[trajectory_studio] 준비 완료. http://localhost:{args.port}", flush=True)
 
-    print(f"[trajectory_studio] 초기화 중 (object={initial_object}) — cuRobo IK warmup…")
-    app = TrajectoryStudio(server, objects, initial_object, results, initial_result)
-    print(f"[trajectory_studio] 준비 완료. http://localhost:{args.port}")
+    def tick(dt: float):
+        studio.tick(dt)
+        studio.runner.pump()
 
-    last = time.perf_counter()
-    while True:
-        now = time.perf_counter()
-        app.tick(now - last)
-        app.runner.pump()
-        last = now
-        time.sleep(0.05)
+    return app.run(tick, period=0.05)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
