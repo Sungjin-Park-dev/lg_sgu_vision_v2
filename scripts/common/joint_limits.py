@@ -19,9 +19,10 @@ import yaml
 
 JOINT_LIMITS_YAML = Path(__file__).resolve().parents[1] / "moveit" / "ur_config" / "joint_limits.yaml"
 
+from .robot import JOINT_NAMES
+
 # 궤적 배열의 열 순서. cuRobo 로봇 yml 의 cspace.joint_names, UR 드라이버의 관절 순서와 같다.
-UR_JOINT_ORDER = ("shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
-                  "wrist_1_joint", "wrist_2_joint", "wrist_3_joint")
+UR_JOINT_ORDER = tuple(JOINT_NAMES)
 
 
 @dataclass(frozen=True)

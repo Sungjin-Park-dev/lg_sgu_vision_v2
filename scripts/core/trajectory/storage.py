@@ -18,14 +18,7 @@ def save_trajectory_csv(solutions, ee_positions, ee_quaternions, output_path,
     import os
     import tempfile
 
-    JOINT_NAMES = [
-        "shoulder_pan_joint",
-        "shoulder_lift_joint",
-        "elbow_joint",
-        "wrist_1_joint",
-        "wrist_2_joint",
-        "wrist_3_joint",
-    ]
+    from common.robot import JOINT_NAMES
 
     header = ["time"] + [f"{robot_name}-{j}" for j in JOINT_NAMES] + [
         "target-POS_X", "target-POS_Y", "target-POS_Z",

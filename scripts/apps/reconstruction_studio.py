@@ -19,6 +19,7 @@ from scipy.spatial.transform import Rotation
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from common.math_utils import wxyz_from_matrix  # noqa: E402
 from core.realscan.calibration import (  # noqa: E402
     CalibrationQualityError, CharucoBoard, board_centre_frame, board_size, board_spread, calibration_limits,
     check_board_depth, mean_board_pose, solve_hand_eye, validate_holdout,
@@ -80,8 +81,8 @@ def json_signature(value):
 
 
 def quat(T):
-    q = Rotation.from_matrix(T[:3, :3]).as_quat()
-    return tuple(q[[3, 0, 1, 2]])
+    """4x4 → viser 용 (w, x, y, z) 튜플."""
+    return tuple(wxyz_from_matrix(T[:3, :3]))
 
 
 def apply(T, p):

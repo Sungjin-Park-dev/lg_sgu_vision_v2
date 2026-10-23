@@ -16,10 +16,16 @@
 
 import argparse
 import csv
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
+
+# 독립 CLI 로도 실행된다(uv run scripts/core/trajectory/publish.py) — scripts/ 를 import root 로.
+SCRIPTS_ROOT = Path(__file__).resolve().parents[2]
+if str(SCRIPTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_ROOT))
 
 try:
     import rclpy
@@ -38,14 +44,7 @@ except ModuleNotFoundError as exc:
     class Node:  # type: ignore[no-redef]
         pass
 
-JOINT_NAMES = [
-    "shoulder_pan_joint",
-    "shoulder_lift_joint",
-    "elbow_joint",
-    "wrist_1_joint",
-    "wrist_2_joint",
-    "wrist_3_joint",
-]
+from common.robot import JOINT_NAMES  # noqa: E402
 
 # Inspection publishes to joint_trajectory_controller (kept separate from
 # scaled_joint_trajectory_controller, which MoveIt uses) so the two are gated

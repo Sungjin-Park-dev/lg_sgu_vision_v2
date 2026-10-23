@@ -27,9 +27,9 @@ import threading
 from pathlib import Path
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 from common import config
+from common.math_utils import wxyz_from_matrix
 from core.reconstruction import sim, storage
 from core.reconstruction.pipeline import FusionParams, reconstruct, recon_report
 from core.reconstruction.segment import OBJECT, OBSTACLE, OUTSIDE, classify_pixels
@@ -48,11 +48,6 @@ POINT_SIZE = 0.0015
 def _frame_colors(n: int) -> np.ndarray:
     return np.array([[int(255 * c) for c in colorsys.hsv_to_rgb(i / max(n, 1), 0.75, 0.95)]
                      for i in range(n)], dtype=np.uint8)
-
-
-def _wxyz(R: np.ndarray) -> tuple:
-    x, y, z, w = Rotation.from_matrix(R).as_quat()
-    return (float(w), float(x), float(y), float(z))
 
 
 class ScanPanel:
@@ -224,7 +219,7 @@ class ScanPanel:
         R_p = sim.world_T_object()[:3, :3]                    # 스튜디오 /scene 이 쓰는 회전
         T_s = sim.world_T_object(sim.scan_object_pose(plan))  # 스캔 당시 pose (없으면 지금 배치)
         R = R_p @ T_s[:3, :3].T
-        return _wxyz(R), tuple(float(v) for v in -R @ T_s[:3, 3])
+        return tuple(wxyz_from_matrix(R)), tuple(float(v) for v in -R @ T_s[:3, 3])
 
     def _draw_root(self, obj: str, plan) -> None:
         wxyz, position = self._scan_root_transform(obj, plan)
@@ -238,7 +233,7 @@ class ScanPanel:
             self._handles["camera"].append(srv.scene.add_camera_frustum(
                 f"/scan/frames/{name}/camera", fov=np.radians(spec.vfov_deg),
                 aspect=spec.width / spec.height, scale=0.03,
-                color=tuple(int(c) for c in colors[i]), wxyz=_wxyz(T[:3, :3]),
+                color=tuple(int(c) for c in colors[i]), wxyz=wxyz_from_matrix(T[:3, :3]),
                 position=tuple(float(v) for v in T[:3, 3])))
 
     def _draw_roi(self, plan) -> None:

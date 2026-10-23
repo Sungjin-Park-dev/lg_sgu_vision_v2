@@ -42,14 +42,10 @@ sys.path.insert(0, str(SCRIPTS_ROOT))
 from common import config as _config  # noqa: E402
 from common import scene_config as _scene_config  # noqa: E402
 from common.math_utils import quaternion_to_rotation_matrix  # noqa: E402
+from common.robot import JOINT_NAMES  # noqa: E402
 from core.isaac import scene as urscene  # noqa: E402
 from core.reconstruction import storage  # noqa: E402
 from core.reconstruction.sensor import ScanCameraSpec  # noqa: E402
-
-JOINT_NAMES = [
-    "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
-    "wrist_1_joint", "wrist_2_joint", "wrist_3_joint",
-]
 SCAN_CAMERA_NAME = "ScanCamera"
 # USD 카메라의 aperture 는 아무 값이어도 된다 — focal 과의 비만 내부 파라미터를 정한다.
 H_APERTURE_MM = 20.955

@@ -27,13 +27,13 @@ import numpy as np
 import torch
 import viser
 import yourdfpy
-from scipy.spatial.transform import Rotation
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS_ROOT = PROJECT_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_ROOT))
 
 from common import config                       # noqa: E402
+from common.math_utils import wxyz_from_matrix  # noqa: E402
 from core import trajectory as PT              # noqa: E402  (헤비: curobo import)
 from curobo.types import Pose, GoalToolPose     # noqa: E402
 from curobo.inverse_kinematics import InverseKinematics, InverseKinematicsCfg  # noqa: E402
@@ -44,12 +44,6 @@ MAX_REP_SLIDER = NUM_SEEDS - 1       # 대표해 인덱스 슬라이더 상한(�
 COLOR_ROBOT_FREE = (170, 174, 184)
 COLOR_ROBOT_COLLIDE = (224, 96, 88)
 DATA_ROOT = PROJECT_ROOT / "data"
-
-
-def _wxyz_from_matrix(R: np.ndarray) -> np.ndarray:
-    """3x3 회전행렬 → (w, x, y, z) quaternion."""
-    q = Rotation.from_matrix(R).as_quat()        # (x, y, z, w)
-    return np.array([q[3], q[0], q[1], q[2]], dtype=np.float64)
 
 
 @contextlib.contextmanager
@@ -135,7 +129,7 @@ class RobotViz:
         for name, h in self.handles.items():
             T = self.cs.graph.get(name)[0]
             h.position = T[:3, 3]
-            h.wxyz = _wxyz_from_matrix(T[:3, :3])
+            h.wxyz = wxyz_from_matrix(T[:3, :3])
 
     def camera_optical_pose(self, q) -> np.ndarray:
         """주어진 config 에서 camera_optical_frame 의 base_link 기준 4x4 변환."""

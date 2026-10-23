@@ -43,13 +43,13 @@ import numpy as np
 import torch
 import trimesh
 import viser
-from scipy.spatial.transform import Rotation
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_ROOT = PROJECT_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_ROOT))
 
 from common import config, scene_config  # noqa: E402
+from common.math_utils import wxyz_from_matrix  # noqa: E402
 from core import trajectory as PT  # noqa: E402
 from core.glns import read_result_hdf5  # noqa: E402
 from core.trajectory.live_ik import (  # noqa: E402
@@ -75,12 +75,6 @@ COLOR_REACH_FREE = (70, 210, 120)
 COLOR_REACH_BLOCKED = (224, 96, 88)
 COLOR_ROBOT_FREE = (170, 174, 184)
 COLOR_ROBOT_COLLIDE = (224, 96, 88)
-
-
-def _wxyz_from_matrix(R: np.ndarray) -> np.ndarray:
-    """3x3 회전행렬 → (w, x, y, z) quaternion."""
-    q = Rotation.from_matrix(R).as_quat()        # (x, y, z, w)
-    return np.array([q[3], q[0], q[1], q[2]], dtype=np.float64)
 
 
 def _decode_attr(value):
@@ -552,7 +546,7 @@ class TrajectoryStudio:
         i = int(min(self.sl_vp.value, len(self.world_poses) - 1))
         T = self.world_poses[i]
         pos = T[:3, 3]
-        wxyz = _wxyz_from_matrix(T[:3, :3])
+        wxyz = wxyz_from_matrix(T[:3, :3])
         if self._vp_sel is not None:
             self._vp_sel.remove()
         self._vp_sel = self.server.scene.add_point_cloud(
@@ -601,7 +595,7 @@ class TrajectoryStudio:
         free = np.zeros(N, dtype=bool)
         for i in range(N):
             T = self.world_poses[i]
-            reps, colliding = self.backend.solve_reps(T[:3, 3], _wxyz_from_matrix(T[:3, :3]))
+            reps, colliding = self.backend.solve_reps(T[:3, 3], wxyz_from_matrix(T[:3, :3]))
             free[i] = len(reps) > 0 and bool((~colliding).any())
         k = int(free.sum())
         self.reach_md.content = f"reachable (collision-free) **{k}/{N}**"
@@ -1070,7 +1064,7 @@ class TrajectoryStudio:
 
         position = self.world_poses[viewpoint, :3, 3]
         rotation = self.world_poses[viewpoint, :3, :3]
-        wxyz = _wxyz_from_matrix(rotation)
+        wxyz = wxyz_from_matrix(rotation)
         if self.highlight is not None:
             self.highlight.remove()
         if self.camera_frame is not None:

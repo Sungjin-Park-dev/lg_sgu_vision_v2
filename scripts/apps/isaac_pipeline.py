@@ -59,21 +59,14 @@ from common import config as _cfg_module  # noqa: E402
 from common import scene_config  # noqa: E402
 from common import speed_model as _speed  # noqa: E402
 
-JOINT_NAMES = [
-    "shoulder_pan_joint",
-    "shoulder_lift_joint",
-    "elbow_joint",
-    "wrist_1_joint",
-    "wrist_2_joint",
-    "wrist_3_joint",
-]
-
-# Must match scripts/core/trajectory/settings.py::IK_RANDOM_SEED. Kept local because
-# this module is imported by Isaac Sim's bundled Python before the uv subprocess.
-IK_RANDOM_SEED = 123
-# Must match scripts/core/trajectory/settings.py::CANDIDATE_DEDUP_RAD (default dedup
-# threshold for the Check-and-Save-IK / GLNS IK candidate stage).
-CANDIDATE_DEDUP_RAD = 0.08
+# 관절 이름·IK 상수·quaternion 유틸은 common 이 소유한다(numpy 만 — Isaac 번들 파이썬에서
+# cuRobo 없이 import 된다). 예전에는 "settings.py 와 맞춰야 함" 복사본이 여기 있었다.
+from common.math_utils import (  # noqa: E402
+    compose_pose, quat_mul, quat_rotate, quat_to_rotvec, rotvec_to_quat,
+)
+from common.robot import (  # noqa: E402
+    CANDIDATE_DEDUP_RAD, IK_RANDOM_SEED, JOINT_NAMES, swap_ur_base_frame,
+)
 
 # Motion Speed 의 결합 모델은 common/speed_model.py 에 있다(앱과 settings.py 기본값이 공유).
 # 배율 둘: 스캔 배율 → EE 선·각속도(보간 구간), 이동 배율 → 관절 속도·가속도 배율(플래닝
@@ -91,176 +84,6 @@ WAYPOINT_KIND_COLOR_UNKNOWN = 0xFF8888CC   # 라벨 없는 옛 CSV / 읽기 실�
 CSV_PATH_RE = re.compile(r"CSV saved to (\S+)")
 IK_H5_PATH_RE = re.compile(r"IK_SOLUTIONS_H5 (\S+)")      # check_ik.py 가 저장 경로를 찍는 줄
 
-
-def rotvec_to_quat(rv) -> np.ndarray:
-    """회전벡터(축각, rad) → quaternion (w,x,y,z).
-
-    아루코/UR 이 자세를 이 형식으로 준다. **성분 하나를 각도로 떼어 쓸 수 없다** —
-    rz 는 rx=ry=0 일 때만 yaw 와 같다. 그래서 여기서 제대로 변환한다.
-    scipy 를 쓰지 않는 것은 Isaac 번들 파이썬에서 도는 코드이기 때문이다.
-    """
-    v = np.asarray(rv, dtype=np.float64).reshape(3)
-    theta = float(np.linalg.norm(v))
-    if theta < 1e-12:
-        return np.array([1.0, 0.0, 0.0, 0.0])
-    axis = v / theta
-    s = np.sin(theta / 2.0)
-    return np.array([np.cos(theta / 2.0), *(axis * s)])
-
-
-def quat_mul(a, b) -> np.ndarray:
-    """quaternion 곱 (w,x,y,z). a 를 b 에 왼쪽에서 합성한다."""
-    w1, x1, y1, z1 = (float(v) for v in a)
-    w2, x2, y2, z2 = (float(v) for v in b)
-    return np.array([
-        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
-        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
-        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
-        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
-    ])
-
-
-def quat_rotate(quat, vector) -> np.ndarray:
-    """Rotate a 3-vector by a quaternion (w,x,y,z)."""
-    q = np.asarray(quat, dtype=np.float64).reshape(4)
-    q = q / np.linalg.norm(q)
-    v = np.asarray(vector, dtype=np.float64).reshape(3)
-    # Equivalent to q * (0, v) * conjugate(q), without constructing temporaries.
-    qv = q[1:]
-    return v + 2.0 * np.cross(qv, np.cross(qv, v) + q[0] * v)
-
-
-def compose_pose(parent_pos, parent_quat, child_pos, child_quat):
-    """Compose ``T_world_parent @ T_parent_child`` as position + quaternion.
-
-    ArUco placement uses this as ``T_base_link_marker @ T_marker_object``.
-    """
-    p_parent = np.asarray(parent_pos, dtype=np.float64).reshape(3)
-    q_parent = np.asarray(parent_quat, dtype=np.float64).reshape(4)
-    p_child = np.asarray(child_pos, dtype=np.float64).reshape(3)
-    q_child = np.asarray(child_quat, dtype=np.float64).reshape(4)
-    q = quat_mul(q_parent, q_child)
-    q /= np.linalg.norm(q)
-    return p_parent + quat_rotate(q_parent, p_child), q
-
-
-# UR 컨트롤러의 'base' 프레임 ↔ URDF 의 'base_link' 프레임: **Z 축 180° 차이**.
-# 우리가 만든 게 아니라 UR 공식 ur_description(ur_macro.xacro 의
-# base_link-base_fixed_joint)이 정의한 것이다 — base_link 는 REP-103 정렬
-# (X+ 앞/Y+ 왼쪽/Z+ 위)이고 base 는 펜던트·RTDE·URScript 가 쓰는 UR 규약이다.
-# 둘 다 "로봇 베이스 (0,0,0) 기준"이라 부르므로 말로는 구분되지 않는다 — 값을 그대로
-# 넣으면 물체가 정확히 반대편에 놓인다.
-_Z180_QUAT = np.array([0.0, 0.0, 0.0, 1.0])      # Rz(180°) as (w,x,y,z)
-
-
-def swap_ur_base_frame(pos, quat):
-    """UR 'base' ↔ URDF 'base_link' pose 변환. Z 축 180° 는 자기 역이라 양방향 같은 함수다.
-
-    위치는 x,y 부호가 뒤집히고 z 는 그대로. 회전은 Rz(180°) 를 합성한다 —
-    **회전벡터 성분의 부호를 뒤집는 것으로는 안 된다**(축각은 성분별 연산이 성립하지 않는다).
-    """
-    p = np.asarray(pos, dtype=np.float64).reshape(3)
-    return np.array([-p[0], -p[1], p[2]]), quat_mul(_Z180_QUAT, quat)
-
-
-def quat_to_rotvec(q) -> np.ndarray:
-    """quaternion (w,x,y,z) → 회전벡터 (rad). rotvec_to_quat 의 역."""
-    q = np.asarray(q, dtype=np.float64).reshape(4)
-    n = np.linalg.norm(q)
-    if n < 1e-12:
-        return np.zeros(3)
-    q = q / n
-    if q[0] < 0.0:                      # 최단 회전으로 정규화 (q 와 -q 는 같은 회전)
-        q = -q
-    s = float(np.linalg.norm(q[1:]))
-    if s < 1e-12:
-        return np.zeros(3)
-    theta = 2.0 * float(np.arctan2(s, q[0]))
-    return (q[1:] / s) * theta
-
-GHOST_ROOT_PATH = "/World/UR20_preview"
-# prim 이름 → 씬 YAML 의 장애물 이름(USD prim 규칙: 영문/숫자/_).
-_SCENE_PRIM_NAME_RE = re.compile(r"[^A-Za-z0-9_]")
-GHOST_USD_NAME = "ur20_with_camera_ghost.usd"
-
-# Trajectory controllers, gated by pipeline mode (only one active at a time):
-#   MoveIt (RViz move_group) → MOVEIT_CONTROLLER
-#   Inspection (publish_trajectory) → INSPECTION_CONTROLLER
-# 어느 것이 활성인지는 이 앱이 아니라 스택의 mode_gate.py 가 /looksgood/mode 를 보고 정한다.
-# 여기서는 Cancel 버튼의 goal 취소 대상 이름으로만 쓴다.
-MOVEIT_CONTROLLER = "scaled_joint_trajectory_controller"
-INSPECTION_CONTROLLER = "joint_trajectory_controller"
-
-# Matches scene.load_target_object (/World/{config.TARGET_OBJECT['name']}).
-TARGET_OBJECT_PRIM = "/World/target_object"
-# 도면 없는 복원(Scan Object 패널). 둘 다 최상위에 둔다 — target_object 밑에 두면 물체를 다시
-# 로드할 때(load_target_object 가 서브트리를 지운다) 같이 사라진다.
-SCAN_ROI_PRIM = "/World/ScanROI"
-SCAN_RECON_PRIM = "/World/ScanRecon"
-SCAN_RUN_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
-ARUCO_MARKER_PRIM = "/World/ArUcoMarkerPreview"
-ARUCO_MARKER_DEFAULT_SIZE_M = 0.05
-ARUCO_MARKER_THICKNESS_M = 0.001
-# ArUco marker pose input frames. Order is the ComboBox index.
-#   base_link = URDF·씬 YAML·cuRobo·Isaac 이 쓰는 프레임 (ROS REP-103)
-#   base      = UR 펜던트·RTDE·URScript, 그리고 그걸 쓰는 아루코 측정이 주는 프레임
-POSE_FRAMES = ("base_link (scene/URDF)", "base (UR pendant/ArUco)")
-
-VIEWPOINTS_ROOT_PRIM = f"{TARGET_OBJECT_PRIM}/Viewpoints"
-VIEWPOINTS_POINTS_PRIM = f"{VIEWPOINTS_ROOT_PRIM}/CameraPoints"
-VIEWPOINT_POINT_WIDTH_M = 0.008
-# Tilt 중심으로 고른 viewpoint 하나를 눈에 띄게 (크게 + 노랗게) 그리는 배율.
-VIEWPOINT_HIGHLIGHT_SCALE = 3.0
-COLLISION_SPHERES_SCOPE_NAME = "CuRoboCollisionSpheres"
-FOV_PLANE_SCOPE_NAME = "CameraFovPlane"
-FOV_PLANE_OUTLINE_WIDTH_M = 0.003
-FOV_PLANE_CENTERLINE_WIDTH_M = 0.002
-# Camera range: a grid of rays cast across the FOV from the optical origin,
-# drawn to where they actually hit the target object (ray-mesh intersection).
-CAMERA_RANGE_SCOPE_NAME = "CameraRangeRays"
-CAMERA_RANGE_GRID = 7  # N×N rays across the FOV
-CAMERA_RANGE_RAY_WIDTH_M = 0.0012
-CAMERA_RANGE_HIT_WIDTH_M = 0.003
-CAMERA_RANGE_UPDATE_DT = 0.05  # s between live re-casts (rays follow the camera)
-# Tilt 부채꼴 시각화. 물체의 로컬 프레임에 그린다(viewpoint 점들과 같은 자리) — 그러면
-# 기즈모로 물체를 옮겨도 USD 가 알아서 따라오고, robot/world 프레임 변환이 아예 필요 없다.
-TILT_FAN_SCOPE_NAME = "TiltFan"
-TILT_FAN_ARC_WIDTH_M = 0.0025
-TILT_FAN_WAYPOINT_WIDTH_M = 0.005
-TILT_FAN_RAY_WIDTH_M = 0.0010
-TILT_FAN_CENTER_WIDTH_M = 0.014
-# 시선을 waypoint 마다 그리면 부채꼴이 뭉개진다 — leg 당 이만큼만, 최대각은 반드시 포함.
-TILT_FAN_RAYS_PER_LEG = 7
-# leg 4개를 색으로 구분한다. 기존 씬 색과 뜻이 겹치지 않게 골랐다(viewpoint=cyan,
-# FOV=주황/노랑, range=초록, hit=빨강).
-TILT_LEG_COLORS = {
-    "up": (1.00, 0.85, 0.10),
-    "down": (0.60, 0.40, 1.00),
-    "left": (0.20, 0.70, 1.00),
-    "right": (1.00, 0.35, 0.60),
-}
-TILT_CENTER_COLOR = (1.00, 1.00, 1.00)
-
-# 충돌 스피어 시각화에서 주황으로 칠할 링크(그 외는 초록). ur20_with_camera.yml 이
-# 스피어를 가진 링크만 의미가 있다 — 지금은 camera_link 하나다.
-CAMERA_COLLISION_LINKS = {
-    "camera_link",
-}
-
-# Execute 패널의 HOME 이동. 각 leg 는 두 버튼이다: Plan 이 현재 자세 → 목표를 plan_move.py
-# 로 계획해 고스트에 올리고, Move 가 그 계획을 실행한다. 계획 없이는 움직이지 않는다.
-HOME_TRANSITIONS = {
-    "approach": {"goal": "scan start", "plan": "Plan to Start", "move": "Move to Start"},
-    "return": {"goal": "HOME", "plan": "Plan to HOME", "move": "Move to HOME"},
-}
-
-# Move 가 실행 직전에 "계획이 아직 유효한가" 를 재확인할 때 쓰는 허용 오차.
-# 관절 오차를 실행기의 1e-4 rad(무이동 판정)로 잡으면 sim articulation 의 정착 오차나
-# 실로봇 엔코더 노이즈에도 걸린다. 0.5° 면 실행기가 덧붙이는 직선이 최소 램프(0.5 s)
-# 안에 묻혀 무해하다 — _pending_move_ready 주석 참고.
-MOVE_PLAN_STALE_TOL_RAD = np.deg2rad(0.5)
-MOVE_PLAN_OBJ_POS_TOL_M = 1e-3
-MOVE_PLAN_OBJ_QUAT_TOL = 1e-3
 
 
 def discover_objects() -> list[str]:
