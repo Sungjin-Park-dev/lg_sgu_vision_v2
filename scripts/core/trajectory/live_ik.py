@@ -9,7 +9,6 @@ UR20 + 검사 물체에 대한 cuRobo IK 대표해/충돌을 푸는 재사용 �
                    batch_collision_check 를 재사용하므로, 여기서 'collision-free 대표해
                    0개'로 나오는 viewpoint 는 plan_trajectory 가 drop 하는 것과 일치한다.
   - `RobotViz`   — cuRobo collision STL 을 yourdfpy FK 로 구동해 viser 에 렌더.
-  - `discover_objects` / `discover_viewpoints` — data/ 아래 물체·viewpoint 탐색.
 
 좌표계: 전부 robot base_link 프레임(미터). 로봇 base = viser 원점. (Isaac 의 0.805 m
 mount height 는 적용하지 않는다 — cuRobo IK/충돌이 base_link 프레임이기 때문.)
@@ -212,15 +211,3 @@ class IKBackend:
             colliding, _ = PT.batch_collision_check(reps, self.robot_cfg, self.world)
         return reps, np.asarray(colliding, dtype=bool)
 
-
-# ── 데이터 탐색 ──────────────────────────────────────────────────────────────
-def discover_objects(data_root: Path) -> list[str]:
-    return [p.parent.parent.name for p in sorted(data_root.glob("*/mesh/source.obj"))]
-
-
-def discover_viewpoints(data_root: Path, object_name: str) -> dict[str, Path]:
-    base = data_root / object_name / "viewpoint"
-    out: dict[str, Path] = {}
-    for path in sorted(base.glob("*/viewpoints*.h5")):
-        out[f"{path.parent.name}/{path.name}"] = path
-    return out

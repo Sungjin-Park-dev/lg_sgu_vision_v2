@@ -98,6 +98,7 @@ DEFAULT_DATA_ROOT = PROJECT_ROOT / "data"
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # -> scripts/
 from common import config, scene_config
+from common import data_paths
 from core.viewpoint import (
     DEFAULT_DELAUNAY_DISTANCE_FACTOR,
     DEFAULT_STEP_TOL_LINEAR,
@@ -247,31 +248,14 @@ def distinct_colors(n: int) -> list[tuple[int, int, int]]:
     return out
 
 
-def discover_objects(data_root: Path) -> list[str]:
-    """Object names that have data/{object}/mesh/source.obj."""
-    return [p.parent.parent.name for p in sorted(data_root.glob("*/mesh/source.obj"))]
-
-
-# 읽을 수 있는 메시 형식. .stp/.step 은 cascadio(OpenCASCADE)로 테셀레이션된다.
-MESH_SUFFIXES = (".obj", ".stp", ".step", ".ply", ".stl", ".glb")
-
-
-def discover_meshes(data_root: Path, object_name: str) -> list[Path]:
-    """data/{object}/mesh/ 안의 읽을 수 있는 메시 파일들. source.obj 를 맨 앞에 둔다."""
-    base = data_root / object_name / "mesh"
-    found = [p for p in sorted(base.glob("*"))
-             if p.suffix.lower() in MESH_SUFFIXES and not p.name.endswith(".bak")]
-    found.sort(key=lambda p: (p.name != "source.obj", p.name))
-    return found
+discover_objects = data_paths.discover_objects
+discover_meshes = data_paths.discover_meshes
 
 
 def discover_viewpoints(data_root: Path, object_name: str) -> list[ViewpointEntry]:
-    """Find data/{object}/viewpoint/*/viewpoints*.h5, labelled '{num}/{file}'."""
-    entries: list[ViewpointEntry] = []
-    base = data_root / object_name / "viewpoint"
-    for path in sorted(base.glob("*/viewpoints*.h5")):
-        entries.append(_make_entry(path, object_name, label=f"{path.parent.name}/{path.name}"))
-    return entries
+    """data/{object}/viewpoint/*/viewpoints*.h5 + 점 개수(h5 를 열어 센다)."""
+    return [_make_entry(path, object_name, label)
+            for label, path in data_paths.discover_viewpoints(data_root, object_name).items()]
 
 
 def _make_entry(path: Path, object_name: str, label: str) -> ViewpointEntry:

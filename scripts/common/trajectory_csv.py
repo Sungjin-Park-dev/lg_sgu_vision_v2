@@ -6,7 +6,7 @@ Isaac 앱(isaac_pipeline.py)이 이 함수들을 쓰는데, `core.trajectory` �
 (a) 첫 호출에 UI 를 몇 초 멈추고 (b) 생성 서브프로세스가 GPU 를 쓰는 동안 CUDA
 컨텍스트를 새로 잡는다. 여기 필요한 건 CSV 열 몇 개와 JSON 하나뿐이다.
 
-쓰는 곳: core/trajectory/tilt_motion.py (CLI), apps/isaac_pipeline.py (UI).
+쓰는 곳: core/trajectory/tilt_motion.py (CLI), apps/isaac_pipeline.py (UI), ui/isaac.
 둘이 같은 함수를 봐야 화면의 부채꼴과 실제로 생성될 포즈가 어긋나지 않는다.
 """
 
@@ -19,6 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from .math_utils import quaternion_to_rotation_matrix
+from .robot import JOINT_NAMES
 
 # CSV 가 들고 있는 카메라 포즈 열. 회전은 (x, y, z, w) 순이다.
 CAMERA_POSE_COLUMNS = (
@@ -66,3 +67,31 @@ def load_trajectory_meta(csv_path: Path) -> dict:
             return json.loads(str(d["meta"])) if "meta" in d else {}
     except (ValueError, TypeError, KeyError):
         return {}
+
+
+def load_trajectory_csv(csv_path):
+    """궤적 CSV → (joints (N,6) rad [JOINT_NAMES 순], times (N,) s). time 은 단조 증가여야 한다."""
+    solutions, times = [], []
+    with open(csv_path, "r") as f:
+        reader = csv.DictReader(f)
+        if "time" not in reader.fieldnames:
+            raise ValueError(f"CSV must include a 'time' column: {reader.fieldnames}")
+        col_map = {}
+        for name in JOINT_NAMES:
+            matches = [c for c in reader.fieldnames if c.endswith(name)]
+            if len(matches) != 1:
+                raise ValueError(
+                    f"Expected exactly one column ending with '{name}', "
+                    f"found {matches} in {reader.fieldnames}"
+                )
+            col_map[name] = matches[0]
+        for row in reader:
+            times.append(float(row["time"]))
+            solutions.append([float(row[col_map[n]]) for n in JOINT_NAMES])
+    solutions = np.array(solutions, dtype=np.float64)
+    times = np.array(times, dtype=np.float64)
+    if len(solutions) == 0:
+        raise ValueError("CSV contains no trajectory rows")
+    if len(times) > 1 and np.any(np.diff(times) <= 0.0):
+        raise ValueError("CSV time column must be strictly increasing")
+    return solutions, times

@@ -38,14 +38,10 @@ import json
 import os
 import re
 import shutil
-import signal
-import subprocess
 import sys
-import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from queue import Empty, Queue
 from typing import Callable, Optional
 
 import numpy as np
@@ -58,12 +54,13 @@ from core.isaac import scene as urctl  # noqa: E402
 from common import config as _cfg_module  # noqa: E402
 from common import scene_config  # noqa: E402
 from common import speed_model as _speed  # noqa: E402
+from common.data_paths import discover_objects  # noqa: E402
+from common.trajectory_csv import load_trajectory_csv  # noqa: E402
+from ui.runner import SubprocessRunner  # noqa: E402
 
 # 관절 이름·IK 상수·quaternion 유틸은 common 이 소유한다(numpy 만 — Isaac 번들 파이썬에서
 # cuRobo 없이 import 된다). 예전에는 "settings.py 와 맞춰야 함" 복사본이 여기 있었다.
-from common.math_utils import (  # noqa: E402
-    compose_pose, quat_mul, quat_rotate, quat_to_rotvec, rotvec_to_quat,
-)
+from common.math_utils import compose_pose, quat_to_rotvec, rotvec_to_quat  # noqa: E402
 from common.robot import (  # noqa: E402
     CANDIDATE_DEDUP_RAD, IK_RANDOM_SEED, JOINT_NAMES, swap_ur_base_frame,
 )
@@ -84,17 +81,6 @@ WAYPOINT_KIND_COLOR_UNKNOWN = 0xFF8888CC   # 라벨 없는 옛 CSV / 읽기 실�
 CSV_PATH_RE = re.compile(r"CSV saved to (\S+)")
 IK_H5_PATH_RE = re.compile(r"IK_SOLUTIONS_H5 (\S+)")      # check_ik.py 가 저장 경로를 찍는 줄
 
-
-
-def discover_objects() -> list[str]:
-    """Object names that have data/{object}/mesh/source.obj — Object dropdown candidates.
-
-    Mirrors viewpoint_studio.discover_objects. Listing by source.obj (not
-    source.usd) shows every object; load_target_object reports which ones still
-    need `build_object_usd.py` to produce a source.usd.
-    """
-    data_root = PROJECT_ROOT / "data"
-    return [p.parent.parent.name for p in sorted(data_root.glob("*/mesh/source.obj"))]
 
 
 # =============================================================================
@@ -247,179 +233,6 @@ def set_ghost_visible(ghost_root: str, visible: bool) -> None:
 # =============================================================================
 # Subprocess runner — threaded reader pushes lines to a Queue.
 # =============================================================================
-
-class SubprocessRunner:
-    """Run a subprocess in the background and forward stdout lines to a queue.
-
-    The Kit UI loop polls `pump()` each frame to drain the queue and call the
-    line callback. Stderr is merged into stdout to preserve ordering.
-    """
-
-    # Cancel 은 프로세스 그룹에 SIGTERM 을 보낸다. 이만큼 지나도 안 죽으면 SIGKILL.
-    KILL_GRACE_S = 3.0
-
-    def __init__(self):
-        self._proc: Optional[subprocess.Popen] = None
-        self._queue: Queue = Queue()
-        self._reader: Optional[threading.Thread] = None
-        self._on_line: Optional[Callable[[str], None]] = None
-        self._on_exit: Optional[Callable[[int], None]] = None
-        self._done = True
-        # Bumped on every start(). Queue items carry the generation that produced
-        # them; pump() drops items from a superseded process so a stale __exit__
-        # can't flip _done for a newly started one.
-        self._gen = 0
-        self._term_at: Optional[float] = None
-        self._cancelled = False
-
-    @property
-    def running(self) -> bool:
-        return not self._done
-
-    @property
-    def cancelled(self) -> bool:
-        """마지막 실행이 사용자 Cancel 로 끝났는가 — 실패와 구분해 로그를 정직하게 쓰려고."""
-        return self._cancelled
-
-    def start(self, cmd, cwd, on_line, on_exit, stdin: bool = False):
-        # Supersede any in-flight process instead of raising. A prior
-        # fire-and-forget run (e.g. a quick `ros2 param set`) may not have been
-        # drained by pump() yet — this happens at startup where apply_mode and
-        # apply_pipeline_mode both set the relay before the UI loop pumps.
-        if self.running:
-            self.terminate()
-
-        env = os.environ.copy()
-        # Kit's PYTHONHOME/PATH leaks into children and confuses `uv run`.
-        env.pop("PYTHONHOME", None)
-        env.pop("PYTHONPATH", None)
-        env["PYTHONUNBUFFERED"] = "1"
-
-        self._gen += 1
-        gen = self._gen
-        self._on_line = on_line
-        self._on_exit = on_exit
-        self._done = False
-        self._term_at = None
-        self._cancelled = False
-        proc = subprocess.Popen(
-            cmd, cwd=str(cwd), env=env,
-            stdin=(subprocess.PIPE if stdin else None),
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            bufsize=1, universal_newlines=True,
-            # 자기 프로세스 그룹으로 띄운다 — Cancel 이 bash 뿐 아니라 그 자손(uv → python)
-            # 까지 한 번에 잡아야 한다. `A && B` 셸은 bash 가 exec 하지 않으므로 bash 만
-            # 죽이면 A 가 GPU 를 문 채 살아남고, stdout 파이프도 안 닫혀 reader 스레드가
-            # 끝나지 않는다 → __exit__ 이 오지 않아 UI 가 영원히 잠긴다(실측 확인).
-            start_new_session=True,
-        )
-        self._proc = proc
-        self._reader = threading.Thread(
-            target=self._read_loop, args=(gen, proc), daemon=True)
-        self._reader.start()
-
-    def write_line(self, text: str) -> bool:
-        """stdin 으로 한 줄(개행 포함). 파이프가 없거나 끊겼으면 False — 호출자가 다시 띄운다."""
-        proc = self._proc
-        if proc is None or proc.stdin is None or not self.running:
-            return False
-        try:
-            proc.stdin.write(text + "\n")
-            proc.stdin.flush()
-            return True
-        except (BrokenPipeError, OSError, ValueError):
-            return False
-
-    def _read_loop(self, gen, proc):
-        try:
-            for line in iter(proc.stdout.readline, ""):
-                self._queue.put((gen, line.rstrip("\n")))
-        finally:
-            proc.stdout.close()
-            rc = proc.wait()
-            self._queue.put((gen, "__exit__", rc))
-
-    def _signal_group(self, sig):
-        """프로세스 그룹 전체에 시그널. 그룹이 없으면(경합) 프로세스 하나라도 잡는다."""
-        if self._proc is None:
-            return
-        try:
-            os.killpg(os.getpgid(self._proc.pid), sig)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                self._proc.send_signal(sig)
-            except Exception:  # noqa: BLE001 — 이미 죽었으면 할 일 없음
-                pass
-
-    def terminate(self):
-        """Cancel — 첫 호출은 그룹에 SIGTERM(정리 기회), 두 번째 호출은 즉시 SIGKILL."""
-        if not self.running or self._proc is None:
-            return
-        self._cancelled = True
-        if self._term_at is None:
-            self._term_at = time.time()
-            self._signal_group(signal.SIGTERM)
-        else:
-            self._term_at = None
-            self._signal_group(signal.SIGKILL)
-
-    def pump(self):
-        """Drain the queue, call on_line / on_exit on the UI thread."""
-        # SIGTERM 을 못 받는 자손(CUDA 커널 중 등)이 있으면 유예 뒤 강제 종료한다. 안 그러면
-        # 파이프가 안 닫혀 __exit__ 이 오지 않고 UI 가 잠긴 채 남는다.
-        if (self._term_at is not None and not self._done
-                and time.time() - self._term_at > self.KILL_GRACE_S):
-            self._term_at = None
-            self._signal_group(signal.SIGKILL)
-        if self._on_line is None:
-            return
-        try:
-            while True:
-                item = self._queue.get_nowait()
-                gen, payload = item[0], item[1:]
-                if gen != self._gen:
-                    continue  # output from a superseded process
-                if payload and payload[0] == "__exit__":
-                    self._done = True
-                    if self._on_exit is not None:
-                        self._on_exit(int(payload[1]))
-                else:
-                    self._on_line(str(payload[0]))
-        except Empty:
-            return
-
-
-# =============================================================================
-# CSV loader (inlined — publish_trajectory.load_trajectory_csv pulls in rclpy
-# at module import which is not available in Isaac Sim's bundled Python).
-# =============================================================================
-
-def load_trajectory_csv(csv_path: str):
-    solutions, times = [], []
-    with open(csv_path, "r") as f:
-        reader = csv.DictReader(f)
-        if "time" not in reader.fieldnames:
-            raise ValueError(f"CSV must include a 'time' column: {reader.fieldnames}")
-        col_map = {}
-        for name in JOINT_NAMES:
-            matches = [c for c in reader.fieldnames if c.endswith(name)]
-            if len(matches) != 1:
-                raise ValueError(
-                    f"Expected exactly one column ending with '{name}', "
-                    f"found {matches} in {reader.fieldnames}"
-                )
-            col_map[name] = matches[0]
-        for row in reader:
-            times.append(float(row["time"]))
-            solutions.append([float(row[col_map[n]]) for n in JOINT_NAMES])
-    solutions = np.array(solutions, dtype=np.float64)
-    times = np.array(times, dtype=np.float64)
-    if len(solutions) == 0:
-        raise ValueError("CSV contains no trajectory rows")
-    if len(times) > 1 and np.any(np.diff(times) <= 0.0):
-        raise ValueError("CSV time column must be strictly increasing")
-    return solutions, times
-
 
 # =============================================================================
 # Direct Isaac executor — drives the real articulation in-process, without ROS.
@@ -951,7 +764,7 @@ class PipelineWindow:
         # Object currently loaded in the scene (gizmo target). Tracked so Generate
         # can validate the picked h5 against it and warn on mismatch.
         self._current_object = default_object
-        self._objects = discover_objects()
+        self._objects = discover_objects(PROJECT_ROOT / "data")
         if default_object and default_object not in self._objects:
             self._objects.insert(0, default_object)
         if not self._objects:

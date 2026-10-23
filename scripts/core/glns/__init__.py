@@ -25,6 +25,7 @@ from .ik_store import (
 )
 from .storage import (
     decode_and_validate_tour,
+    decode_attr,
     parse_glns_tour,
     read_result_hdf5,
     write_result_hdf5,

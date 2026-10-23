@@ -29,15 +29,10 @@ from __future__ import annotations
 
 import argparse
 import colorsys
-import json
-import os
 import re
-import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
-from queue import Empty, Queue
 
 import numpy as np
 import torch
@@ -49,13 +44,13 @@ SCRIPTS_ROOT = PROJECT_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_ROOT))
 
 from common import config, scene_config  # noqa: E402
+from common.data_paths import discover_objects, discover_results, discover_viewpoints  # noqa: E402
 from common.math_utils import wxyz_from_matrix  # noqa: E402
 from core import trajectory as PT  # noqa: E402
-from core.glns import read_result_hdf5  # noqa: E402
-from core.trajectory.live_ik import (  # noqa: E402
-    MAX_REP_SLIDER, RobotViz, IKBackend, discover_objects, discover_viewpoints,
-)
+from core.glns import decode_attr, read_result_hdf5  # noqa: E402
+from core.trajectory.live_ik import MAX_REP_SLIDER, RobotViz, IKBackend  # noqa: E402
 from core.viewpoint import load_viewpoints_hdf5  # noqa: E402
+from ui.runner import SubprocessRunner  # noqa: E402
 
 DATA_ROOT = PROJECT_ROOT / "data"
 OBJ_NODE = "/studio/object"          # 물체 이동 gizmo (mesh 는 자식 → 드래그하면 따라온다)
@@ -75,80 +70,6 @@ COLOR_REACH_FREE = (70, 210, 120)
 COLOR_REACH_BLOCKED = (224, 96, 88)
 COLOR_ROBOT_FREE = (170, 174, 184)
 COLOR_ROBOT_COLLIDE = (224, 96, 88)
-
-
-def _decode_attr(value):
-    if isinstance(value, bytes):
-        value = value.decode("utf-8", "replace")
-    if isinstance(value, str):
-        try:
-            return json.loads(value)
-        except json.JSONDecodeError:
-            return value
-    if isinstance(value, np.generic):
-        return value.item()
-    return value
-
-
-class SubprocessRunner:
-    """Background subprocess → stdout 라인을 큐로. UI 루프가 매 프레임 pump() 로 비운다."""
-
-    def __init__(self):
-        self._proc = None
-        self._queue: Queue = Queue()
-        self._on_line = None
-        self._on_exit = None
-        self._done = True
-
-    @property
-    def running(self) -> bool:
-        return not self._done
-
-    def start(self, cmd, cwd, on_line, on_exit):
-        if self.running:
-            raise RuntimeError("SubprocessRunner already running")
-        env = os.environ.copy()
-        env["PYTHONUNBUFFERED"] = "1"
-        self._on_line, self._on_exit, self._done = on_line, on_exit, False
-        self._proc = subprocess.Popen(
-            cmd, cwd=str(cwd), env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            bufsize=1, universal_newlines=True,
-        )
-        threading.Thread(target=self._read_loop, daemon=True).start()
-
-    def _read_loop(self):
-        try:
-            for line in iter(self._proc.stdout.readline, ""):
-                self._queue.put(line.rstrip("\n"))
-        finally:
-            self._proc.stdout.close()
-            rc = self._proc.wait()
-            self._queue.put(("__exit__", rc))
-
-    def pump(self):
-        """UI 스레드에서 큐를 비워 on_line/on_exit 호출."""
-        if self._on_line is None:
-            return
-        try:
-            while True:
-                item = self._queue.get_nowait()
-                if isinstance(item, tuple) and item and item[0] == "__exit__":
-                    self._done = True
-                    if self._on_exit is not None:
-                        self._on_exit(int(item[1]))
-                else:
-                    self._on_line(str(item))
-        except Empty:
-            return
-
-
-def discover_results() -> dict[str, Path]:
-    """저장된 GLNS 해를 찾는다 — 궤적 산출물과 같은 폴더에 산다."""
-    results = {}
-    for path in sorted(PROJECT_ROOT.glob("data/*/trajectory/*/solution.h5")):
-        results[str(path.relative_to(PROJECT_ROOT))] = path.resolve()
-    return results
 
 
 def _component_color(component_id: int) -> tuple[int, int, int]:
@@ -780,7 +701,7 @@ class TrajectoryStudio:
 
     # ── GLNS 결과 로드 ───────────────────────────────────────────────────────
     def _source_path(self, metadata: dict) -> Path:
-        source = Path(str(_decode_attr(metadata["source_viewpoints"])))
+        source = Path(str(decode_attr(metadata["source_viewpoints"])))
         return source if source.is_absolute() else PROJECT_ROOT / source
 
     def _load_selected_result_dropdown(self):
@@ -802,13 +723,13 @@ class TrajectoryStudio:
         positions = viewpoint.positions
         normals = viewpoint.normals
 
-        object_name = str(_decode_attr(metadata["object"]))
-        object_position = np.asarray(_decode_attr(metadata["object_position"]), dtype=np.float64)
-        object_quat = np.asarray(_decode_attr(metadata["object_quat_wxyz"]), dtype=np.float64)
+        object_name = str(decode_attr(metadata["object"]))
+        object_position = np.asarray(decode_attr(metadata["object_position"]), dtype=np.float64)
+        object_quat = np.asarray(decode_attr(metadata["object_quat_wxyz"]), dtype=np.float64)
         # 해가 풀린 셀을 그대로 되살린다 — 안 하면 다른 씬으로 띄운 studio 가 그 해를
         # 엉뚱한 장애물 배치 위에 그린다. 순서 주의: 씬 로드가 TARGET_OBJECT 를 되돌린다.
-        snap = _decode_attr(metadata["scene"]) if "scene" in metadata else None
-        if snap is not None and _decode_attr(metadata.get("scene_name")) != config.ACTIVE_SCENE:
+        snap = decode_attr(metadata["scene"]) if "scene" in metadata else None
+        if snap is not None and decode_attr(metadata.get("scene_name")) != config.ACTIVE_SCENE:
             config.load_scene_snapshot(snap)
         config.TARGET_OBJECT["position"] = object_position
         config.TARGET_OBJECT["rotation"] = object_quat
@@ -820,7 +741,7 @@ class TrajectoryStudio:
             self._suppress_object_update = True
             self.dd_object.value = object_name
             self._suppress_object_update = False
-        wd_m = float(_decode_attr(metadata["working_distance_m"]))
+        wd_m = float(decode_attr(metadata["working_distance_m"]))
 
         self.result_h5_path = path
         self.world_poses = PT.build_camera_poses(positions, normals, wd_m)
@@ -882,7 +803,7 @@ class TrajectoryStudio:
             return
         m = self._compute_metrics(self.result)
         meta = self.result["metadata"]
-        pos = np.round(np.asarray(_decode_attr(meta["object_position"]), float), 3).tolist()
+        pos = np.round(np.asarray(decode_attr(meta["object_position"]), float), 3).tolist()
         self.metrics_md.content = (
             f"**placement** pos={pos}\n\n"
             f"reachable **{m['reach'][0]}/{m['reach'][1]}** · "
@@ -1150,7 +1071,7 @@ def main():
         print(f"  Per-object placement '{initial_object}': pos={config.TARGET_OBJECT['position']}, "
               f"quat={config.TARGET_OBJECT['rotation']}")
 
-    results = discover_results()
+    results = discover_results(PROJECT_ROOT)
     initial_result = None
     if args.result is not None:
         path = args.result.resolve()

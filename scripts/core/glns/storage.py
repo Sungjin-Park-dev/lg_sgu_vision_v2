@@ -163,6 +163,20 @@ def write_result_hdf5(
     return output_path
 
 
+def decode_attr(value):
+    """h5 attr 값 → 파이썬 값. bytes/str 은 JSON 이면 풀고, numpy scalar 는 .item()."""
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
 def read_result_hdf5(path: Path) -> dict:
     """Load a GLNS result for the Viser inspector and tests."""
     path = Path(path)
