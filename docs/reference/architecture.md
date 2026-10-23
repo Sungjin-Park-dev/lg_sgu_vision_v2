@@ -5,7 +5,8 @@
 ```text
 scripts/
 ├── apps/       사용자 GUI 4개 (viser 3 + Isaac 1) — 진입점. argparse + 조립 + 메인 루프
-├── ui/         GUI 계층: runner(서브프로세스), viser/(ViserApp·팔레트·RobotViz·panels/)
+├── ui/         GUI 계층: runner(서브프로세스), viser/(ViserApp·팔레트·RobotViz·panels/),
+│               isaac/(PipelineWindow + 패널 12개 — Isaac 앱의 omni.ui)
 ├── core/       headless 엔진: viewpoint, trajectory, glns, reconstruction, isaac, realscan
 ├── common/     numpy-only 공유: config·scene_config·robot(관절 이름·IK 상수)·math_utils·data_paths
 ├── setup/      mesh와 USD 준비 도구
